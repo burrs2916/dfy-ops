@@ -5,13 +5,13 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ops::health;
 use crate::ops::registry::{ServiceDef, ServiceKind};
 
 /// 单项环境检查的结论。
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckStatus {
     /// 满足要求
@@ -20,10 +20,13 @@ pub enum CheckStatus {
     Warn,
     /// 致命缺失（该服务将无法运行）
     Fail,
+    /// 等待上游：本服务自身就绪，但依赖服务未运行——先启动依赖再看本服务。
+    /// 不计入「失败」（2026-12-09 生产反馈：依赖没起来全标红，真正的问题被淹没）。
+    Waiting,
 }
 
 /// 一条环境检查项。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckItem {
     /// 稳定 id（修复建议键控 / 前端键控），不随显示名变化
     pub id: String,
@@ -45,7 +48,7 @@ pub struct CheckItem {
 }
 
 /// 单个服务的环境检查报告。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceEnvReport {
     pub id: String,
     pub name: String,
@@ -139,18 +142,18 @@ fn probe(cmd: &str, args: &[&str]) -> Option<String> {
         }
     };
     let (stdout, stderr) = read_output(&mut child);
-    let text = if stdout.trim().is_empty() { stderr } else { stdout };
+    let text = if stdout.trim().is_empty() {
+        stderr
+    } else {
+        stdout
+    };
     if !status.success() {
         // 非零退出：退出码 + 输出内容是失败的直接证据（此前这里静默返回 None）
         let code = status
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "信号终止".into());
-        return probe_failed(
-            cmd,
-            args,
-            &format!("退出码={code} 输出={}", text.trim()),
-        );
+        return probe_failed(cmd, args, &format!("退出码={code} 输出={}", text.trim()));
     }
     match text.lines().find(|l| !l.trim().is_empty()) {
         Some(l) => Some(l.trim().to_string()),
@@ -158,8 +161,9 @@ fn probe(cmd: &str, args: &[&str]) -> Option<String> {
     }
 }
 
-/// 探测条目的缓存有效期：与全量环境报告缓存（handlers 的 ENV_CACHE_TTL=60s）
-/// 同窗长——报告到期重探时探测条目恰好也到期，两者不会互相供给超期数据。
+/// 探测条目的缓存有效期：全量报告缓存已改为持久化（只在状态更新时 force 重探，
+/// 无年龄过期），本探测缓存保留 60s 短窗——仅约束「连续两次探测」的最短间隔，
+/// 防止短时间内反复冷启子进程；force 重探前会整体清空（见 handlers env_check_all）。
 const PROBE_TTL: Duration = Duration::from_secs(60);
 
 /// 跨请求共享的探测缓存：同一命令（java -version / nginx -v / node -v）
@@ -184,7 +188,10 @@ impl ProbeCache {
             }
         }
         let v = probe(cmd, args);
-        self.map.lock().unwrap().insert(key, (Instant::now(), v.clone()));
+        self.map
+            .lock()
+            .unwrap()
+            .insert(key, (Instant::now(), v.clone()));
         v
     }
 
@@ -208,7 +215,11 @@ pub(crate) fn java_version_tuple(output: &str) -> Option<(u32, u32, u32)> {
     let end = output[start..].find('"')? + start;
     let mut it = output[start..end].split('.');
     let a: u32 = it.next()?.parse().ok()?;
-    let b: u32 = it.next().and_then(|s| s.split('_').next()).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let b: u32 = it
+        .next()
+        .and_then(|s| s.split('_').next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let c: u32 = it
         .next()
         .and_then(|s| s.split('_').next())
@@ -226,10 +237,12 @@ pub(crate) fn java_version_tuple(output: &str) -> Option<(u32, u32, u32)> {
 /// 其他平台用 Temurin（Adoptium）。2026-11-03 定案：平台标准 JDK 17（向下兼容
 /// 跑 JDK8 字节码），提示统一引导 JDK 17——不再按 JDK 8 引导。
 fn java_fix_hint(major: u32) -> String {
+    // 全本地交付（2026-12-09 定案）：交付机常无外网，在线下载/winget 全部不再是
+    // 修复路径——安装包统一从「设置 → 本地资源目录」的 JDK/ 约定目录取。
     if cfg!(target_os = "windows") {
-        format!("winget install -e --id Microsoft.OpenJDK.{major}   # 或访问 https://adoptium.net 安装 JDK {major}")
+        format!("把 JDK {major} 免安装 zip 放入「设置 → 本地资源目录」的 JDK/ 目录，再到「修复中心 → 安装维护」一键安装")
     } else {
-        format!("brew install --cask temurin@{major}   # 或访问 https://adoptium.net 安装 JDK {major}")
+        format!("把 JDK {major} 免安装包放入本地资源目录的 JDK/ 目录后重新检测")
     }
 }
 
@@ -247,8 +260,8 @@ fn fix_hint_for(id: &str) -> String {
     match id {
         "java" => java_fix_hint(17),
         "runtime-path" => by_platform(
-            "托管部署：winget install -e --id nginx.nginx；dev 运行：从 https://nodejs.org 安装 Node.js",
-            "托管部署：brew install nginx；dev 运行：brew install node",
+            "托管部署：把 nginx zip 放入本地资源目录的 nginx/ 目录，在「修复中心 → 安装维护」一键安装；dev 运行：安装 Node.js",
+            "托管部署：把 nginx 包放入本地资源目录后在修复中心安装；dev 运行：brew install node",
         ),
         "greptime" | "service-greptime" | "dep-greptime" => {
             "GreptimeDB 随边缘计算捆绑启动（端点读取其 config.toml）：请到「修复中心 → 安装维护」启动边缘计算后重新检测，无需远程部署配置".into()
@@ -257,7 +270,7 @@ fn fix_hint_for(id: &str) -> String {
         "service-vernemq" | "dep-vernemq" => "VerneMQ 为远程部署模式（本机不安装）：请到「远程部署」配置虚拟机/远程主机地址后重新检测".into(),
         "service-minio" | "dep-minio" => "MinIO 为远程部署模式（本机不安装）：请到「远程部署」配置虚拟机/远程主机地址后重新检测".into(),
         "service-mysql" | "dep-mysql" => by_platform(
-            "winget install -e --id Oracle.MySQL   # 或访问 https://dev.mysql.com/downloads/ 安装 MySQL Server",
+            "把 MySQL zip 放入本地资源目录的 MySQL/ 目录，在「修复中心 → 安装维护」一键安装；本机已有外来 MySQL 时先在「安装维护」卸载替换",
             "brew install mysql   # 或用 OrbStack/Docker 容器提供",
         ),
         "service-redis" | "dep-redis" => {
@@ -322,7 +335,8 @@ fn item(
         expected: expected.into(),
         actual: actual.into(),
         is_fatal: status == CheckStatus::Fail,
-        fix_hint: if status == CheckStatus::Pass {
+        fix_hint: if status == CheckStatus::Pass || status == CheckStatus::Waiting {
+            // 等待上游的指引写在 actual 里（启动哪个依赖、去哪启动），不进修复建议
             String::new()
         } else {
             fix_hint_for(id)
@@ -338,10 +352,15 @@ fn tcp_ok(port: u16) -> bool {
 /// （run_cmd 实际执行者）；PATH 不可用时盘点本机已装 JDK（注册表 JAVA_HOME/
 /// PATH 实时读取，逐个实跑验证版本），区分「配置修复」与「需要安装」。
 /// 不再认交付包内置 JRE。
-fn push_path_java_check(items: &mut Vec<CheckItem>, expected_major: u32, cache: Option<&ProbeCache>) {
+fn push_path_java_check(
+    items: &mut Vec<CheckItem>,
+    expected_major: u32,
+    cache: Option<&ProbeCache>,
+) {
     let java = probe_cached(cache, "java", &["-version"]);
     let path_ver = java.as_deref().and_then(java_version_tuple);
-    let it = if let Some((major, minor, patch)) = path_ver.filter(|(m, _, _)| *m >= expected_major) {
+    let it = if let Some((major, minor, patch)) = path_ver.filter(|(m, _, _)| *m >= expected_major)
+    {
         item(
             "java",
             "Java 运行时",
@@ -388,7 +407,7 @@ fn push_path_java_check(items: &mut Vec<CheckItem>, expected_major: u32, cache: 
                     CheckStatus::Fail,
                 );
                 it.fix_hint = format!(
-                    "可通过「一键修复」自动安装 Eclipse Temurin {expected_major} JRE（MSI 静默安装并配置 JAVA_HOME/PATH，需管理员确认）"
+                    "把 JDK {expected_major} 免安装 zip 放入本地资源目录 JDK/ 目录，到「修复中心 → 安装维护」一键安装（解压 → 写 JAVA_HOME/PATH → 版本验证）；本机有旧版 JDK 可先在「安装维护」卸载替换"
                 );
                 it
             }
@@ -398,11 +417,11 @@ fn push_path_java_check(items: &mut Vec<CheckItem>, expected_major: u32, cache: 
                     "Java 运行时",
                     "运行时",
                     &format!("JDK {expected_major}+"),
-                    "未检测到 java；本机未安装 JDK {expected_major}+ 运行时",
+                    &format!("未检测到 java；本机未安装 JDK {expected_major}+ 运行时"),
                     CheckStatus::Fail,
                 );
                 it.fix_hint = format!(
-                    "可通过「一键修复」自动安装 Eclipse Temurin {expected_major} JRE（MSI 静默安装并配置 JAVA_HOME/PATH，需管理员确认）"
+                    "把 JDK {expected_major} 免安装 zip 放入本地资源目录 JDK/ 目录，到「修复中心 → 安装维护」一键安装（解压 → 写 JAVA_HOME/PATH → 版本验证）"
                 );
                 it
             }
@@ -434,7 +453,9 @@ fn detect_webview2() -> Option<String> {
     for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
         for sub in SUBKEYS {
             for flags in [KEY_READ, KEY_READ | KEY_WOW64_32KEY] {
-                if let Ok(k) = RegKey::predef(hive).open_subkey_with_flags(format!(r"{sub}\{GUID}"), flags) {
+                if let Ok(k) =
+                    RegKey::predef(hive).open_subkey_with_flags(format!(r"{sub}\{GUID}"), flags)
+                {
                     if let Ok(pv) = k.get_value::<String, _>("pv") {
                         if !pv.is_empty() {
                             return Some(pv);
@@ -538,7 +559,10 @@ pub fn check_service_env_with(
                     #[cfg(target_os = "windows")]
                     let (actual, status) = if hit {
                         (
-                            format!("已安装（卸载注册表记录：{}）", def.product_names.join(" / ")),
+                            format!(
+                                "已安装（卸载注册表记录：{}）",
+                                def.product_names.join(" / ")
+                            ),
                             CheckStatus::Pass,
                         )
                     } else {
@@ -588,7 +612,14 @@ pub fn check_service_env_with(
                     let actual = ver
                         .map(|v| format!("已安装 WebView2 Runtime {v}"))
                         .unwrap_or_else(|| "未检测到（需安装 Edge WebView2 Runtime）".into());
-                    items.push(item("webview2", "WebView2 运行时", "运行时", "WebView2 Runtime", &actual, status));
+                    items.push(item(
+                        "webview2",
+                        "WebView2 运行时",
+                        "运行时",
+                        "WebView2 Runtime",
+                        &actual,
+                        status,
+                    ));
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
@@ -738,10 +769,12 @@ pub fn check_service_env_with(
             );
             if def.id == "mysql" {
                 // 手动安装过的机器（服务已注册/目录存在）建议是「启动」，不是重装——
-                // 引导去装第二份 MySQL 反而制造冲突；无任何安装痕迹时保留默认安装提示
+                // 引导去装第二份 MySQL 反而制造冲突；无任何安装痕迹时保留默认安装提示。
+                // 外来 MySQL 与平台部署冲突时给出「卸载替换」路：修复中心卸载支持
+                // MSI 条目静默清理（mysql_msi_entries），保证平台版本安装可靠。
                 if let Some(src) = detect_mysql_install() {
                     it.fix_hint = format!(
-                        "本机已安装 MySQL（{src}），但服务未运行——请在 Windows 服务管理器启动 MySQL 服务，或到「修复中心 → 安装维护」操作后重新检查"
+                        "本机已安装 MySQL（{src}）：若要交给平台托管，到「修复中心 → 安装维护」一键卸载（含 MSI 静默清理）后重装平台版本；只想用现有实例则在服务管理器启动它"
                     );
                 }
             } else if def.static_site {
@@ -785,14 +818,25 @@ pub fn check_service_env_with(
                     format!("127.0.0.1:{port} 可达"),
                 )
             }
-            (None, None) => (false, "requires 配置缺少 path/port".into(), "有效配置".into()),
+            (None, None) => (
+                false,
+                "requires 配置缺少 path/port".into(),
+                "有效配置".into(),
+            ),
         };
         let status = if ok {
             CheckStatus::Pass
         } else {
             CheckStatus::Warn
         };
-        items.push(item(req.check_id(), &req.label, "外部依赖", &expected, &actual, status));
+        items.push(item(
+            req.check_id(),
+            &req.label,
+            "外部依赖",
+            &expected,
+            &actual,
+            status,
+        ));
     }
 
     // ===== 4. dependsOn 依赖检查（引用被依赖服务的实时状态，同一事实来源） =====
@@ -815,14 +859,13 @@ pub fn check_service_env_with(
                 } else if let Some((host, port)) = &dep.remote {
                     let ep = format!("{host}:{port}");
                     let (status, detail) = if dep.running && dep.healthy {
-                        (
-                            CheckStatus::Pass,
-                            format!("远程端点 {ep} 可达（TCP 连通）"),
-                        )
+                        (CheckStatus::Pass, format!("远程端点 {ep} 可达（TCP 连通）"))
                     } else {
                         (
                             CheckStatus::Fail,
-                            format!("远程端点 {ep} 不可达——请先在「远程部署」配置页检查地址与密码设置"),
+                            format!(
+                                "远程端点 {ep} 不可达——请先在「远程部署」配置页检查地址与密码设置"
+                            ),
                         )
                     };
                     item(
@@ -847,18 +890,24 @@ pub fn check_service_env_with(
                         (CheckStatus::Pass, format!("运行中，端口 {ports_txt}"))
                     } else if dep.running {
                         // 依赖在跑但端口不可达：非致命，但功能可能受限
-                        (CheckStatus::Warn, format!("运行中但端口不可达（{ports_txt}）"))
+                        (
+                            CheckStatus::Warn,
+                            format!("运行中但端口不可达（{ports_txt}）"),
+                        )
                     } else {
-                        // 依赖没跑：致命——先把它拉起来，启动本服务没有意义。
-                        // detail 必须给出路：只写「未运行」用户会以为本服务装坏了
-                        //（实测反馈：「前端报错就是缺失」）。
+                        // 依赖没跑：本服务自身没毛病，标「等待上游」而非失败——
+                        // 真正的问题（包缺失/端口被占）不该被级联红字淹没。
+                        // detail 必须给出路：先启动依赖，本服务才有意义。
                         let hint = if def.run_cmd.is_empty() {
                             // 静态站点（VueSpa）：没有自己的启动动作，页面可达性完全靠依赖
-                            format!("未运行——{dep_id} 起来后页面才可达；请到「修复中心 → 安装维护」启动它")
+                            format!("等待上游：{dep_id} 起来后页面才可达——请先到「修复中心 → 安装维护」启动它，再回来重新检测")
                         } else {
-                            "未运行——请到「修复中心 → 安装维护」页签启动，或在本服务详情页重新检查".to_string()
+                            format!(
+                                "等待上游：请先到「修复中心 → 安装维护」启动 {}，再重新检测本服务",
+                                dep.name
+                            )
                         };
-                        (CheckStatus::Fail, hint)
+                        (CheckStatus::Waiting, hint)
                     };
                     item(
                         &format!("dep-{dep_id}"),
@@ -882,10 +931,14 @@ pub fn check_service_env_with(
         items.push(it);
     }
 
+    // 结论分级：真正的问题（Fail）> 自身警告（Warn）> 等待上游（Waiting）> 满足。
+    // 只有「等待上游」时总体标等待——依赖没起来不再把整张卡拖成红色失败。
     let overall = if items.iter().any(|i| i.status == CheckStatus::Fail) {
         CheckStatus::Fail
     } else if items.iter().any(|i| i.status == CheckStatus::Warn) {
         CheckStatus::Warn
+    } else if items.iter().any(|i| i.status == CheckStatus::Waiting) {
+        CheckStatus::Waiting
     } else {
         CheckStatus::Pass
     };
@@ -993,7 +1046,11 @@ mod tests {
         // 但依赖项必须全 Pass（dfy-backend + nginx 都在跑且健康）
         let def = def_of("dfy-ui");
         let report = check_service_env_with(&def, &st, None);
-        let dep_items: Vec<_> = report.items.iter().filter(|i| i.id.starts_with("dep-")).collect();
+        let dep_items: Vec<_> = report
+            .items
+            .iter()
+            .filter(|i| i.id.starts_with("dep-"))
+            .collect();
         for item in &dep_items {
             assert_eq!(
                 item.status,
@@ -1012,8 +1069,15 @@ mod tests {
     #[test]
     fn dfy_backend_checks_jar_artifact_and_java8() {
         let def = def_of("dfy-backend");
-        assert_eq!(def.java_major, Some(17), "平台标准 JDK 17，期望值必须声明为 17");
-        assert!(def.requires.iter().any(|r| r.check_id() == "jar"), "必须声明 JAR 产物检查");
+        assert_eq!(
+            def.java_major,
+            Some(17),
+            "平台标准 JDK 17，期望值必须声明为 17"
+        );
+        assert!(
+            def.requires.iter().any(|r| r.check_id() == "jar"),
+            "必须声明 JAR 产物检查"
+        );
         assert!(
             def.run_cmd.contains("{{java}}") || def.run_cmd.contains("{java}"),
             "run_cmd 必须用 java 占位符（检测与启动同源）"
@@ -1042,12 +1106,18 @@ mod tests {
             .find(|i| i.id == "service-dfy-backend")
             .expect("未运行的服务必须出状态项");
         assert_eq!(svc.status, CheckStatus::Warn);
-        assert!(svc.fix_hint.contains("启动"), "未运行应引导启动: {}", svc.fix_hint);
+        assert!(
+            svc.fix_hint.contains("启动"),
+            "未运行应引导启动: {}",
+            svc.fix_hint
+        );
         // 除 jar 与「服务状态」外不允许其他非 Pass（Java 版本、依赖检查都应通过）
         let others: Vec<&CheckItem> = report
             .items
             .iter()
-            .filter(|i| i.id != "jar" && !i.id.starts_with("service-") && i.status != CheckStatus::Pass)
+            .filter(|i| {
+                i.id != "jar" && !i.id.starts_with("service-") && i.status != CheckStatus::Pass
+            })
             .collect();
         assert!(
             others.is_empty(),
@@ -1061,7 +1131,10 @@ mod tests {
     #[test]
     fn java_check_env_only_adapts() {
         let def = def_of("dfy-backend");
-        let st = states(&[("mysql", true, true, &[3306]), ("redis", true, true, &[6379])]);
+        let st = states(&[
+            ("mysql", true, true, &[3306]),
+            ("redis", true, true, &[6379]),
+        ]);
         let report = check_service_env_with(&def, &st, None);
         let java = report
             .items
@@ -1093,17 +1166,18 @@ mod tests {
         // 绝对路径；没有（dev/CI 机）→ 回退裸 `java`。不再读 PATH/JAVA_HOME。
         match crate::ops::env_repair::managed_java_home() {
             Some(home) => {
-                let exe = if cfg!(target_os = "windows") { "java.exe" } else { "java" };
+                let exe = if cfg!(target_os = "windows") {
+                    "java.exe"
+                } else {
+                    "java"
+                };
                 assert!(
                     resolved.starts_with(&home) && resolved.contains(exe),
                     "有托管 JDK 应解析到其 bin 下的 java: {resolved}"
                 );
             }
             None => {
-                assert_eq!(
-                    resolved, "java -jar x.jar",
-                    "无托管 JDK 应回退裸 PATH java"
-                );
+                assert_eq!(resolved, "java -jar x.jar", "无托管 JDK 应回退裸 PATH java");
             }
         }
         assert_eq!(
@@ -1123,14 +1197,15 @@ mod tests {
         assert!(!hint.contains("JDK 8 "), "修复提示不得再引导 JDK 8: {hint}");
     }
 
-    /// 依赖检查走 dependsOn + 实时状态视图：依赖未运行 → Fail（启动无意义）；
+    /// 依赖检查走 dependsOn + 实时状态视图：依赖未运行 → Waiting（等待上游，
+    /// 不算失败——2026-12-09 生产反馈：依赖没起来全标红，真正的问题被淹没）；
     /// 运行但端口不可达 → Warn；未注册 → Warn。全部由声明驱动，无硬编码端口。
     #[test]
     fn dependency_checks_driven_by_depends_on() {
         let def = def_of("dfy-backend");
         assert_eq!(def.depends_on, vec!["mysql", "redis"]);
 
-        // MySQL 挂了 → fail；Redis 健康 → pass
+        // MySQL 挂了 → 等待上游；Redis 健康 → pass
         let st = states(&[
             ("dfy-backend", false, false, &[]),
             ("mysql", false, false, &[]),
@@ -1139,9 +1214,18 @@ mod tests {
         let report = check_service_env_with(&def, &st, None);
         let mysql = report.items.iter().find(|i| i.id == "dep-mysql").unwrap();
         let redis = report.items.iter().find(|i| i.id == "dep-redis").unwrap();
-        assert_eq!(mysql.status, CheckStatus::Fail, "依赖未运行应为 fail（启动无意义）");
+        assert_eq!(
+            mysql.status,
+            CheckStatus::Waiting,
+            "依赖未运行应为等待上游（非失败）"
+        );
+        assert!(!mysql.is_fatal, "等待上游不是致命项，不该阻断启动");
         assert_eq!(redis.status, CheckStatus::Pass);
-        assert_eq!(report.overall, CheckStatus::Fail);
+        assert_ne!(
+            report.overall,
+            CheckStatus::Fail,
+            "仅依赖未就绪不得把整张卡拖成失败"
+        );
 
         // MySQL 在跑但端口不可达 → warn
         let st = states(&[
@@ -1183,7 +1267,11 @@ mod tests {
             "未配置的远程依赖应判绿（视为未启用）: {}",
             minio.actual
         );
-        assert!(minio.actual.contains("未配置远程端点"), "actual: {}", minio.actual);
+        assert!(
+            minio.actual.contains("未配置远程端点"),
+            "actual: {}",
+            minio.actual
+        );
         // overall 允许其他项（如 requires 路径在测试机不存在）为 Warn，但绝不能 Fail
         assert_ne!(
             report.overall,
@@ -1237,7 +1325,11 @@ mod tests {
             .expect("未运行的服务必须出状态项");
         assert_eq!(it.status, CheckStatus::Warn);
         assert_eq!(it.actual, "未检测到运行");
-        assert!(it.fix_hint.contains("启动"), "未运行应引导启动: {}", it.fix_hint);
+        assert!(
+            it.fix_hint.contains("启动"),
+            "未运行应引导启动: {}",
+            it.fix_hint
+        );
     }
 
     /// 进程在 ≠ 一定可用：端口就绪分级——就绪 = Pass，未就绪 = Warn
@@ -1257,7 +1349,11 @@ mod tests {
             .find(|i| i.id == "service-state")
             .expect("运行中必须出状态项");
         assert_eq!(it.status, CheckStatus::Pass);
-        assert!(it.actual.contains("就绪"), "文案应反馈端口就绪: {}", it.actual);
+        assert!(
+            it.actual.contains("就绪"),
+            "文案应反馈端口就绪: {}",
+            it.actual
+        );
 
         let down = check_service_env_with(
             &def,
@@ -1270,7 +1366,11 @@ mod tests {
             .find(|i| i.id == "service-state")
             .expect("运行中必须出状态项");
         assert_eq!(it.status, CheckStatus::Warn, "进程在但端口未就绪必须警示");
-        assert!(it.actual.contains("未就绪"), "文案应反馈端口未就绪: {}", it.actual);
+        assert!(
+            it.actual.contains("未就绪"),
+            "文案应反馈端口未就绪: {}",
+            it.actual
+        );
         assert!(!it.fix_hint.is_empty(), "未就绪必须给出修复/排查出路");
     }
 
@@ -1320,7 +1420,11 @@ mod tests {
             report.items
         );
         let dep = report.items.iter().find(|i| i.id == "dep-dfy-backend");
-        assert!(dep.is_some(), "dfy-ui 应依赖检查 dfy-backend: {:?}", report.items);
+        assert!(
+            dep.is_some(),
+            "dfy-ui 应依赖检查 dfy-backend: {:?}",
+            report.items
+        );
     }
 
     /// 2026-11-10 定案：gateway-console 改静态托管（Nginx :4200 直出 dist，
@@ -1329,10 +1433,19 @@ mod tests {
     #[test]
     fn static_gateway_console_env_skips_node_and_requires_dist() {
         let def = def_of("gateway-console");
-        assert!(def.static_site, "gateway-console 应为 static_site（静态托管）");
+        assert!(
+            def.static_site,
+            "gateway-console 应为 static_site（静态托管）"
+        );
         assert!(def.run_cmd.is_empty(), "静态托管无运行命令");
-        assert!(def.depends_on.iter().any(|d| d == "nginx"), "应依赖宿主 nginx");
-        assert!(def.requires.iter().any(|r| r.check_id() == "dist"), "必须声明 dist 静态产物检查");
+        assert!(
+            def.depends_on.iter().any(|d| d == "nginx"),
+            "应依赖宿主 nginx"
+        );
+        assert!(
+            def.requires.iter().any(|r| r.check_id() == "dist"),
+            "必须声明 dist 静态产物检查"
+        );
 
         let report = check_service_env_with(&def, &states(&[]), None);
         assert!(
@@ -1423,13 +1536,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let st = states_with_remote(&[
             ("redis", true, true, &[port], Some(("127.0.0.1", port))),
-            (
-                "dfy-backend",
-                false,
-                false,
-                &[],
-                None,
-            ),
+            ("dfy-backend", false, false, &[], None),
         ]);
         let report = check_service_env_with(&def, &st, None);
         let svc = report
@@ -1438,13 +1545,22 @@ mod tests {
             .find(|i| i.id == "service-redis")
             .expect("必须包含 service-redis 检查项");
         assert_eq!(svc.status, CheckStatus::Pass, "端点连通应 Pass: {:?}", svc);
-        assert!(svc.actual.contains(&port.to_string()), "实际值应显示端点: {}", svc.actual);
+        assert!(
+            svc.actual.contains(&port.to_string()),
+            "实际值应显示端点: {}",
+            svc.actual
+        );
 
         // dfy-backend 视角：dep-redis 走远程端点判定
         let be = def_of("dfy-backend");
         let report = check_service_env_with(&be, &st, None);
         let dep = report.items.iter().find(|i| i.id == "dep-redis").unwrap();
-        assert_eq!(dep.status, CheckStatus::Pass, "远程端点连通时依赖应 Pass: {:?}", dep);
+        assert_eq!(
+            dep.status,
+            CheckStatus::Pass,
+            "远程端点连通时依赖应 Pass: {:?}",
+            dep
+        );
 
         // 不可达端点（空闲端口）：Fail + 引导去「远程部署」配置页，不提示本地安装
         let free = std::net::TcpListener::bind("127.0.0.1:0")
@@ -1457,8 +1573,17 @@ mod tests {
             ("dfy-backend", false, false, &[], None),
         ]);
         let report = check_service_env_with(&def, &down, None);
-        let svc = report.items.iter().find(|i| i.id == "service-redis").unwrap();
-        assert_eq!(svc.status, CheckStatus::Fail, "端点不可达应 Fail: {:?}", svc);
+        let svc = report
+            .items
+            .iter()
+            .find(|i| i.id == "service-redis")
+            .unwrap();
+        assert_eq!(
+            svc.status,
+            CheckStatus::Fail,
+            "端点不可达应 Fail: {:?}",
+            svc
+        );
         assert!(
             svc.fix_hint.contains("远程部署"),
             "修复提示应引导去远程部署配置页: {}",
@@ -1473,6 +1598,10 @@ mod tests {
         let report = check_service_env_with(&be, &down, None);
         let dep = report.items.iter().find(|i| i.id == "dep-redis").unwrap();
         assert_eq!(dep.status, CheckStatus::Fail, "远程端点不可达时依赖应 Fail");
-        assert!(dep.fix_hint.contains("远程部署"), "依赖修复提示应引导去远程部署配置页: {}", dep.fix_hint);
+        assert!(
+            dep.fix_hint.contains("远程部署"),
+            "依赖修复提示应引导去远程部署配置页: {}",
+            dep.fix_hint
+        );
     }
 }

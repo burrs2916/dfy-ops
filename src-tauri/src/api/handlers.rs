@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -145,18 +145,25 @@ fn to_status(
     let (run_state, ports, healthy, installed) = if let Some((host, port)) = remote {
         let ok = health::check_tcp(host, *port, PROBE_TIMEOUT_MS);
         (
-            if ok { RunState::Detected } else { RunState::Down },
+            if ok {
+                RunState::Detected
+            } else {
+                RunState::Down
+            },
             vec![*port],
             ok,
             true,
         )
     } else if managed {
-        // edge-conductor：端口展示同样跟随 config.toml 实际值（配置中心可改）
+        // edge-conductor：端口展示跟随 config.toml 实际值；nginx/dfy-ui 跟随
+        // nginx.conf 实际 listen（80 被保留区间占用时安装期自动换过端口）
         let ports = if def.id == "edge-conductor" {
             crate::ops::edge_config::effective_ports(
                 std::path::Path::new(&def.install_dir),
                 &def.ports,
             )
+        } else if matches!(def.id.as_str(), "nginx" | "dfy-ui") {
+            vec![crate::ops::nginx_config::site_port()]
         } else {
             def.ports.clone()
         };
@@ -205,12 +212,14 @@ fn managed_healthy(def: &ServiceDef) -> bool {
         true
     } else {
         // edge-conductor 的端口可被配置中心修改——健康探测以 config.toml
-        // 实际端口为准，否则改端口后永远显示「不健康」
+        // 实际端口为准，否则改端口后永远显示「不健康」；nginx/dfy-ui 同理跟随 conf
         let ports = if def.id == "edge-conductor" {
             crate::ops::edge_config::effective_ports(
                 std::path::Path::new(&def.install_dir),
                 &def.ports,
             )
+        } else if matches!(def.id.as_str(), "nginx" | "dfy-ui") {
+            vec![crate::ops::nginx_config::site_port()]
         } else {
             def.ports.clone()
         };
@@ -359,18 +368,44 @@ pub async fn start_env_repair(
         })));
     }
 
-    // 纯净机：启动自动安装（Windows：下载+UAC 提权静默装；其他平台返回指引）
-    match crate::ops::env_repair::start_jdk_install(
-        expected,
-        state.env_cache.clone(),
-        state.repair.clone(),
-    ) {
-        Ok(_) => Ok(Json(serde_json::json!({
-            "ok": true,
-            "action": "install",
-            "message": format!("开始自动安装 Eclipse Temurin {expected} JRE（下载 → 管理员确认 → 验证），进度见下方任务状态")
+    // 纯净机无达标 JDK → 本地资源目录安装（全本地交付：无在线下载链路）。
+    // java 的 zip 管线与通用修复同一套（解压 → 写 JAVA_HOME/PATH → 版本验证），
+    // 包不在时给明确的放置指引，不再尝试联网。
+    let dir = state.app_settings.lock().unwrap().resource_dir.clone();
+    let zip = if dir.is_empty() {
+        None
+    } else {
+        blocking(move || crate::ops::resource::find_zip(&dir, "java")).await
+    };
+    match zip {
+        Some(f) => {
+            let started = crate::ops::env_repair::start_zip_install(
+                "java",
+                f.path,
+                crate::ops::env_repair::JDK_MANAGED_HOME.to_string(),
+                state.env_cache.clone(),
+                state.repair.clone(),
+                state.procs.clone(),
+                state.registry.clone(),
+            );
+            match started {
+                Ok(()) => Ok(Json(serde_json::json!({
+                    "ok": true,
+                    "action": "install",
+                    "message": format!(
+                        "开始离线安装 JDK {expected}（{}：解压 → 写 JAVA_HOME/PATH → 版本验证），进度见下方任务状态",
+                        f.file_name
+                    )
+                }))),
+                Err(e) => Ok(Json(serde_json::json!({"ok": false, "error": e}))),
+            }
+        }
+        None => Ok(Json(serde_json::json!({
+            "ok": false,
+            "error": format!(
+                "本地资源目录未找到 JDK {expected} 安装包：请把 JDK {expected} 免安装 zip 放入「设置 → 本地资源目录」的 JDK/ 目录后重试（交付环境不提供在线下载）"
+            )
         }))),
-        Err(e) => Ok(Json(serde_json::json!({"ok": false, "error": e}))),
     }
 }
 
@@ -435,9 +470,7 @@ pub async fn diagnostics_open_log_dir() -> Json<serde_json::Value> {
 }
 
 /// 跨平台调用系统文件管理器打开目录。
-fn open_in_file_manager(
-    dir: &std::path::Path,
-) -> std::io::Result<std::process::Child> {
+fn open_in_file_manager(dir: &std::path::Path) -> std::io::Result<std::process::Child> {
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer").arg(dir).spawn()
@@ -466,7 +499,10 @@ fn open_in_file_manager_select(file: &std::path::Path) -> std::io::Result<std::p
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg("-R").arg(file).spawn()
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(file)
+            .spawn()
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -530,7 +566,10 @@ pub async fn start_service(
         return Json(serde_json::json!({"ok": false, "error": "service not found"}));
     }
     // 静态托管（dfy-ui）：无进程可启动，nginx 已代为承载
-    if find_def(&state, &id).map(|d| d.static_site).unwrap_or(false) {
+    if find_def(&state, &id)
+        .map(|d| d.static_site)
+        .unwrap_or(false)
+    {
         return Json(serde_json::json!({"ok": false,
             "error": "静态托管服务：由 nginx 反代承载，无需启动；检测按端口可达性判定"}));
     }
@@ -701,10 +740,8 @@ pub async fn log_files(State(state): State<Arc<AppState>>) -> Json<serde_json::V
     let rows = blocking(move || {
         let snap = ProcSnapshot::capture();
         let deps = dep_states(&s, &snap);
-        let running: HashMap<String, bool> = deps
-            .iter()
-            .map(|(id, d)| (id.clone(), d.running))
-            .collect();
+        let running: HashMap<String, bool> =
+            deps.iter().map(|(id, d)| (id.clone(), d.running)).collect();
         s.registry
             .iter()
             // 只收录「本地可收集日志」的服务：log_paths 为空 = 纯远程或无日志
@@ -930,7 +967,9 @@ pub async fn log_backup(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let def = find_def(&state, &id).ok_or(StatusCode::NOT_FOUND)?;
     if !log_path_allowed(def, &body.path) {
-        return Ok(Json(serde_json::json!({"ok": false, "error": "该文件不在此服务的日志声明范围内"})));
+        return Ok(Json(
+            serde_json::json!({"ok": false, "error": "该文件不在此服务的日志声明范围内"}),
+        ));
     }
     let src = body.path.clone();
     let result = blocking(move || {
@@ -948,7 +987,9 @@ pub async fn log_backup(
             .file_name()
             .map(|x| x.to_string_lossy().to_string())
             .unwrap_or_else(|| "log".into());
-        let dst = sp.with_file_name(format!("{name}.bak-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}"));
+        let dst = sp.with_file_name(format!(
+            "{name}.bak-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}"
+        ));
         std::fs::copy(sp, &dst)
             .map(|_| format!("{}", dst.display()))
             .map_err(|e| format!("备份失败：{e}"))
@@ -980,9 +1021,8 @@ fn remove_file_with_fallback(path: &str, service_id: &str, ports: &[u16]) -> Res
             // 锁定判定：1.83 才有 std::io::ErrorKind::ResourceBusy，我们 MSRV 1.77
             // 靠错误字符串匹配更靠谱（Windows "being used / denied"，Unix EBUSY 文本也会走到这里）
             let msg = e.to_string().to_lowercase();
-            let is_locked = msg.contains("being used")
-                || msg.contains("denied")
-                || msg.contains("busy");
+            let is_locked =
+                msg.contains("being used") || msg.contains("denied") || msg.contains("busy");
             if !is_locked {
                 return Err(format!("删除失败：{e}"));
             }
@@ -1002,7 +1042,9 @@ fn remove_file_with_fallback(path: &str, service_id: &str, ports: &[u16]) -> Res
     }
     // 等 300ms 让 OS 真正释放文件句柄（Windows NTFS 有短暂延迟）
     std::thread::sleep(std::time::Duration::from_millis(300));
-    std::fs::remove_file(sp).map_err(|e| format!("删除失败（文件被其他进程占用，已尝试强杀 {service_id} 但仍锁着：{e}）"))
+    std::fs::remove_file(sp).map_err(|e| {
+        format!("删除失败（文件被其他进程占用，已尝试强杀 {service_id} 但仍锁着：{e}）")
+    })
 }
 
 /// 日志维护：删除日志文件。正在写该文件的服务（logback/nginx）会自动重建，
@@ -1014,7 +1056,9 @@ pub async fn log_delete(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let def = find_def(&state, &id).ok_or(StatusCode::NOT_FOUND)?;
     if !log_path_allowed(def, &body.path) {
-        return Ok(Json(serde_json::json!({"ok": false, "error": "该文件不在此服务的日志声明范围内"})));
+        return Ok(Json(
+            serde_json::json!({"ok": false, "error": "该文件不在此服务的日志声明范围内"}),
+        ));
     }
     let path = body.path.clone();
     let sid = id.clone();
@@ -1037,7 +1081,9 @@ pub async fn log_clear(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let def = find_def(&state, &id).ok_or(StatusCode::NOT_FOUND)?;
     if !log_path_allowed(def, &body.path) {
-        return Ok(Json(serde_json::json!({"ok": false, "error": "该文件不在此服务的日志声明范围内"})));
+        return Ok(Json(
+            serde_json::json!({"ok": false, "error": "该文件不在此服务的日志声明范围内"}),
+        ));
     }
     let path = body.path.clone();
     let result = blocking(move || {
@@ -1080,7 +1126,11 @@ fn unix_to_local(ts: u64) -> (u32, u32, u32, u32, u32, u32) {
     let ts = ts + 8 * 3600;
     let days = (ts / 86400) as i64;
     let rem = ts % 86400;
-    let (h, mi, s) = ((rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32);
+    let (h, mi, s) = (
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    );
     // civil_from_days（Howard Hinnant 算法）
     let z = days + 719468;
     let era = z.div_euclid(146097);
@@ -1178,7 +1228,8 @@ fn dep_states(state: &AppState, snap: &ProcSnapshot) -> environment::DepStates {
         handles
             .into_iter()
             .map(|h| {
-                let (id, st, ports, remote, remote_only) = h.join().expect("服务状态探测线程 panic");
+                let (id, st, ports, remote, remote_only) =
+                    h.join().expect("服务状态探测线程 panic");
                 (
                     id,
                     environment::DepState {
@@ -1199,11 +1250,7 @@ fn dep_states(state: &AppState, snap: &ProcSnapshot) -> environment::DepStates {
 ///
 /// 单服务刷新不需要全量扫描——此前 env_check 为图省事构建全部服务的
 /// statuses()，Windows 上等于为一个服务付一轮全量 TCP 探测的代价。
-fn dep_states_for(
-    state: &AppState,
-    snap: &ProcSnapshot,
-    ids: &[String],
-) -> environment::DepStates {
+fn dep_states_for(state: &AppState, snap: &ProcSnapshot, ids: &[String]) -> environment::DepStates {
     state
         .registry
         .iter()
@@ -1230,6 +1277,7 @@ fn overall_label(s: &environment::CheckStatus) -> &'static str {
         environment::CheckStatus::Pass => "通过",
         environment::CheckStatus::Warn => "警告",
         environment::CheckStatus::Fail => "失败",
+        environment::CheckStatus::Waiting => "等待上游",
     }
 }
 
@@ -1239,6 +1287,8 @@ fn overall_level(s: &environment::CheckStatus) -> &'static str {
         environment::CheckStatus::Pass => "INFO",
         environment::CheckStatus::Warn => "WARN",
         environment::CheckStatus::Fail => "ERROR",
+        // 等待上游是时序说明，不是错误——别让它把日志刷成 ERROR
+        environment::CheckStatus::Waiting => "INFO",
     }
 }
 
@@ -1292,12 +1342,13 @@ pub async fn env_check(
             }
         ),
     );
-    // 单服务刷新结果同步进全量缓存对应项：「刷新此服务」后，缓存未过期的
-    // 全量视图立即与最新探测一致，不会出现单服务/全量两份数据打架。
+    // 单服务刷新结果同步进全量缓存对应项：「刷新此服务」后，全量视图立即与
+    // 最新探测一致，不会出现单服务/全量两份数据打架；同步回写磁盘持久缓存。
     if let Some((_, reports)) = state.env_cache.lock().unwrap().as_mut() {
         if let Some(slot) = reports.iter_mut().find(|r| r.id == report.id) {
             *slot = report.clone();
         }
+        crate::ops::env_report_store::save(reports);
     }
     Ok(Json(report))
 }
@@ -1307,7 +1358,12 @@ pub async fn env_check(
 /// 云端服务部署目录：设置里显式指定的 backendInstallDir 优先，否则用注册表内置值。
 /// 设置锁在取值后立即释放，避免跨 await 持锁。
 fn backend_install_dir(state: &AppState, def: &ServiceDef) -> std::path::PathBuf {
-    let override_dir = state.app_settings.lock().unwrap().backend_install_dir.clone();
+    let override_dir = state
+        .app_settings
+        .lock()
+        .unwrap()
+        .backend_install_dir
+        .clone();
     if override_dir.is_empty() {
         std::path::PathBuf::from(&def.install_dir)
     } else {
@@ -1323,7 +1379,9 @@ pub async fn external_config_get(
     let def = find_def(&state, &id).ok_or(StatusCode::NOT_FOUND)?;
     if def.id == "nginx" {
         let install_dir = def.install_dir.clone();
-        let cfg = blocking(move || crate::ops::nginx_config::read(std::path::Path::new(&install_dir))).await;
+        let cfg =
+            blocking(move || crate::ops::nginx_config::read(std::path::Path::new(&install_dir)))
+                .await;
         let path = crate::ops::nginx_config::config_path(std::path::Path::new(&def.install_dir));
         return Ok(Json(match cfg {
             Ok(Some(c)) => serde_json::json!({
@@ -1354,7 +1412,9 @@ pub async fn external_config_get(
     // edge-conductor：config.toml 字段级编辑（换 IP/端口的主要运维入口）
     if def.id == "edge-conductor" {
         let install_dir = def.install_dir.clone();
-        let cfg = blocking(move || crate::ops::edge_config::read(std::path::Path::new(&install_dir))).await;
+        let cfg =
+            blocking(move || crate::ops::edge_config::read(std::path::Path::new(&install_dir)))
+                .await;
         let path = crate::ops::edge_config::config_path(std::path::Path::new(&def.install_dir));
         let res = match cfg {
             Ok(Some(c)) => serde_json::json!({
@@ -1431,7 +1491,9 @@ pub async fn external_config_update(
                     "parse_failed",
                     &format!("nginx 配置保存请求解析失败：{e}"),
                 );
-                return Ok(Json(serde_json::json!({ "ok": false, "error": format!("配置格式错误：{e}") })));
+                return Ok(Json(
+                    serde_json::json!({ "ok": false, "error": format!("配置格式错误：{e}") }),
+                ));
             }
         };
         // 审计摘要：写闭包会消费 cfg，先提取关键字段（均为转发拓扑，无敏感信息）
@@ -1440,7 +1502,10 @@ pub async fn external_config_update(
             cfg.server_name, cfg.listen_port, cfg.backend_host, cfg.backend_port
         );
         let install_dir = def.install_dir.clone();
-        let written = blocking(move || crate::ops::nginx_config::write(std::path::Path::new(&install_dir), &cfg)).await;
+        let written = blocking(move || {
+            crate::ops::nginx_config::write(std::path::Path::new(&install_dir), &cfg)
+        })
+        .await;
         // 写盘成功后自动热加载（nginx -s reload）：运行中立即生效，无需用户
         // 手动去点重载——这就是「改了配置立刻看到效果」的闭环。nginx 没在跑时
         // reload 必然失败，属预期，hint 里说明配置已在下次启动时生效。
@@ -1479,9 +1544,8 @@ pub async fn external_config_update(
                     );
                 }
                 Err(e) => {
-                    reload_note = format!(
-                        "配置已写入；热加载调用失败（{e}），nginx 下次启动时生效。"
-                    );
+                    reload_note =
+                        format!("配置已写入；热加载调用失败（{e}），nginx 下次启动时生效。");
                 }
             }
             crate::debug_log::entry(
@@ -1514,7 +1578,13 @@ pub async fn external_config_update(
                     "write_failed",
                     &format!("写入 nginx.conf 失败（{summary}）：{e}"),
                 );
-                crate::ops_events::record("user", "nginx", "config_update", false, &format!("{summary}：{e}"));
+                crate::ops_events::record(
+                    "user",
+                    "nginx",
+                    "config_update",
+                    false,
+                    &format!("{summary}：{e}"),
+                );
                 serde_json::json!({ "ok": false, "error": e })
             }
         }));
@@ -1531,14 +1601,21 @@ pub async fn external_config_update(
                     "parse_failed",
                     &format!("edge-conductor 配置保存请求解析失败：{e}"),
                 );
-                return Ok(Json(serde_json::json!({ "ok": false, "error": format!("配置格式错误：{e}") })));
+                return Ok(Json(
+                    serde_json::json!({ "ok": false, "error": format!("配置格式错误：{e}") }),
+                ));
             }
         };
         // 审计摘要：端口与地址拓扑（无凭据字段）
         let summary = format!(
             "http={}:{} ws={}:{} upstream={} mqtt={}:{}",
-            cfg.http_bind, cfg.http_port, cfg.ws_bind, cfg.ws_port,
-            cfg.upstream_server_url, cfg.mqtt_broker_url, cfg.mqtt_broker_port
+            cfg.http_bind,
+            cfg.http_port,
+            cfg.ws_bind,
+            cfg.ws_port,
+            cfg.upstream_server_url,
+            cfg.mqtt_broker_url,
+            cfg.mqtt_broker_port
         );
         let install_dir = def.install_dir.clone();
         let saved = blocking(move || {
@@ -1588,7 +1665,9 @@ pub async fn external_config_update(
                 "parse_failed",
                 &format!("dfy-backend 外部配置保存请求解析失败：{e}"),
             );
-            return Ok(Json(serde_json::json!({ "ok": false, "error": format!("配置格式错误：{e}") })));
+            return Ok(Json(
+                serde_json::json!({ "ok": false, "error": format!("配置格式错误：{e}") }),
+            ));
         }
     };
     // 审计摘要：只取非敏感字段——连接串/密码一律不入日志（application-local.yaml
@@ -1626,7 +1705,13 @@ pub async fn external_config_update(
                 "write_failed",
                 &format!("dfy-backend 外部配置写入失败（{summary}）：{e}"),
             );
-            crate::ops_events::record("user", "dfy-backend", "config_update", false, &format!("{summary}：{e}"));
+            crate::ops_events::record(
+                "user",
+                "dfy-backend",
+                "config_update",
+                false,
+                &format!("{summary}：{e}"),
+            );
             Ok(Json(serde_json::json!({ "ok": false, "error": e })))
         }
     }
@@ -1672,7 +1757,9 @@ pub async fn open_config_dir(
                 })));
             }
             None => {
-                return Ok(Json(serde_json::json!({ "ok": false, "error": "路径异常：无父目录" })));
+                return Ok(Json(
+                    serde_json::json!({ "ok": false, "error": "路径异常：无父目录" }),
+                ));
             }
         };
         // 定位到文件本身：资源管理器打开所在目录并高亮该日志（2026-11-05 用户要求）
@@ -1683,9 +1770,16 @@ pub async fn open_config_dir(
                     "INFO",
                     "open_config_dir",
                     "open_select",
-                    &format!("open-log-file-dir target={} file={} dir={}", id, file.display(), dir.display()),
+                    &format!(
+                        "open-log-file-dir target={} file={} dir={}",
+                        id,
+                        file.display(),
+                        dir.display()
+                    ),
                 );
-                Ok(Json(serde_json::json!({ "ok": true, "dir": dir.display().to_string() })))
+                Ok(Json(
+                    serde_json::json!({ "ok": true, "dir": dir.display().to_string() }),
+                ))
             }
             Err(e) => {
                 crate::debug_log::entry(
@@ -1721,7 +1815,9 @@ pub async fn open_config_dir(
     let dir = match path.parent() {
         Some(d) => d.to_path_buf(),
         None => {
-            return Ok(Json(serde_json::json!({ "ok": false, "error": "路径异常：无父目录" })));
+            return Ok(Json(
+                serde_json::json!({ "ok": false, "error": "路径异常：无父目录" }),
+            ));
         }
     };
     if !dir.exists() {
@@ -1746,7 +1842,9 @@ pub async fn open_config_dir(
                 "open",
                 &format!("open-config-dir target={} dir={}", id, dir.display()),
             );
-            Ok(Json(serde_json::json!({ "ok": true, "dir": dir.display().to_string() })))
+            Ok(Json(
+                serde_json::json!({ "ok": true, "dir": dir.display().to_string() }),
+            ))
         }
         Err(e) => {
             crate::debug_log::entry(
@@ -1783,11 +1881,10 @@ pub async fn platform_open(State(state): State<Arc<AppState>>) -> Json<serde_jso
     let url = format!("http://localhost:{port}/");
     // 打开前探测 Nginx 运行态：浏览器能开但页面 502（Nginx 没跑/后端没跑）时
     // 用户会以为按钮坏了——如实在响应里预警，前端展示提醒
-    let nginx_running = tokio::task::spawn_blocking(|| {
-        crate::api::handlers_repair::image_running("nginx.exe")
-    })
-    .await
-    .unwrap_or(false);
+    let nginx_running =
+        tokio::task::spawn_blocking(|| crate::api::handlers_repair::image_running("nginx.exe"))
+            .await
+            .unwrap_or(false);
     let url_for_cmd = url.clone();
     let result = tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
@@ -1819,7 +1916,13 @@ pub async fn platform_open(State(state): State<Arc<AppState>>) -> Json<serde_jso
                 "open",
                 &format!("打开平台页面 {url}"),
             );
-            crate::ops_events::record("user", "nginx", "platform_open", true, &format!("浏览器打开 {url}"));
+            crate::ops_events::record(
+                "user",
+                "nginx",
+                "platform_open",
+                true,
+                &format!("浏览器打开 {url}"),
+            );
             Json(serde_json::json!({
                 "ok": true,
                 "url": url,
@@ -1837,7 +1940,9 @@ pub async fn platform_open(State(state): State<Arc<AppState>>) -> Json<serde_jso
                 "open_failed",
                 &format!("打开 {url} 失败：{m}"),
             );
-            Json(serde_json::json!({ "ok": false, "error": format!("打开浏览器失败：{m}"), "url": url }))
+            Json(
+                serde_json::json!({ "ok": false, "error": format!("打开浏览器失败：{m}"), "url": url }),
+            )
         }
         Err(j) => {
             crate::debug_log::entry(
@@ -1847,7 +1952,9 @@ pub async fn platform_open(State(state): State<Arc<AppState>>) -> Json<serde_jso
                 "open_failed",
                 &format!("打开 {url} 任务异常：{j}"),
             );
-            Json(serde_json::json!({ "ok": false, "error": format!("打开浏览器失败：{j}"), "url": url }))
+            Json(
+                serde_json::json!({ "ok": false, "error": format!("打开浏览器失败：{j}"), "url": url }),
+            )
         }
     }
 }
@@ -1868,12 +1975,16 @@ pub async fn diagnostics_snapshot(State(state): State<Arc<AppState>>) -> Json<se
             serde_json::json!({ "installed": installed, "dirOk": dir_ok, "running": running }),
         );
     }
-    // 关键端口占用（48085=后端，80=平台入口；占用者一并给出）
+    // 关键端口占用（48085=后端，平台入口=nginx 实际 listen；占用者一并给出）
     let ports = tokio::task::spawn_blocking(|| {
-        let b = crate::api::handlers_repair::port_holder(48085)
-            .map(|(pid, n)| format!("{pid} {n}"));
-        let n = crate::api::handlers_repair::port_holder(80).map(|(pid, n)| format!("{pid} {n}"));
-        serde_json::json!({ "48085": b, "80": n })
+        let b =
+            crate::api::handlers_repair::port_holder(48085).map(|(pid, n)| format!("{pid} {n}"));
+        let site = crate::ops::nginx_config::site_port();
+        let n = crate::api::handlers_repair::port_holder(site).map(|(pid, n)| format!("{pid} {n}"));
+        let mut m = serde_json::Map::new();
+        m.insert("48085".into(), serde_json::json!(b));
+        m.insert(site.to_string(), serde_json::json!(n));
+        serde_json::Value::Object(m)
     })
     .await
     .unwrap_or(serde_json::json!({}));
@@ -1909,13 +2020,13 @@ pub async fn diagnostics_snapshot(State(state): State<Arc<AppState>>) -> Json<se
     Json(serde_json::json!({ "ok": true, "snapshot": snapshot }))
 }
 
-/// 环境检查全量结果的缓存有效期：全量探测含多次子进程调用（java/-version 等），开销大。
-const ENV_CACHE_TTL: Duration = Duration::from_secs(60);
-
 /// GET /api/env 查询参数：`force=1` 跳过缓存强制重探。
 ///
+/// 缓存语义（2026-12-09 定案）：force=0 只要有缓存（含启动时从磁盘载入的
+/// 持久缓存）就直接返回、**不按年龄过期**——检测只在「状态更新」时发生
+///（安装/卸载/启停/手动复检走 force=1）。进页面零等待，不再每次全量重探。
 /// 手动「重新检查」必须走 force——用户刚修完环境（装了 JDK / 起了中间件）
-/// 点复检，若被 60s 缓存吞掉，看到的是修复前的旧结论，属于准确度 bug。
+/// 点复检，若被缓存吞掉，看到的是修复前的旧结论，属于准确度 bug。
 #[derive(Debug, Deserialize)]
 pub struct EnvCheckQuery {
     #[serde(default)]
@@ -1935,22 +2046,21 @@ pub async fn env_check_all(
 ) -> Json<Vec<environment::ServiceEnvReport>> {
     if !q.force {
         if let Some((at, reports)) = state.env_cache.lock().unwrap().as_ref() {
-            if at.elapsed() < ENV_CACHE_TTL {
-                // 缓存命中也留痕：用户说「状态不对」时，能区分「没探（缓存）」和「探了但结果如此」
-                crate::debug_log::entry(
-                    crate::debug_log::APP_SCOPE,
-                    "INFO",
-                    "env_check",
-                    "cache_hit",
-                    &format!(
-                        "force={} 缓存年龄={}s 服务数={}",
-                        q.force,
-                        at.elapsed().as_secs(),
-                        reports.len()
-                    ),
-                );
-                return Json(reports.clone());
-            }
+            // 只要有缓存就返回（不按年龄过期）：检测只在状态更新时发生，
+            // 进页面直接吃缓存——含启动时从磁盘载入的持久缓存
+            crate::debug_log::entry(
+                crate::debug_log::APP_SCOPE,
+                "INFO",
+                "env_check",
+                "cache_hit",
+                &format!(
+                    "force={} 缓存年龄={}s 服务数={}",
+                    q.force,
+                    at.elapsed().as_secs(),
+                    reports.len()
+                ),
+            );
+            return Json(reports.clone());
         }
     }
     // 异步锁等待期间不占用 worker 线程；拿到锁后双检，防止等锁期间已被其他请求重建
@@ -1958,26 +2068,24 @@ pub async fn env_check_all(
     let _guard = state.env_rebuild.lock().await;
     if !q.force {
         if let Some((at, reports)) = state.env_cache.lock().unwrap().as_ref() {
-            if at.elapsed() < ENV_CACHE_TTL {
-                crate::debug_log::entry(
-                    crate::debug_log::APP_SCOPE,
-                    "INFO",
-                    "env_check",
-                    "cache_hit",
-                    &format!(
-                        "force={} single-flight 等锁后命中新缓存（年龄={}s）服务数={}",
-                        q.force,
-                        at.elapsed().as_secs(),
-                        reports.len()
-                    ),
-                );
-                return Json(reports.clone());
-            }
+            crate::debug_log::entry(
+                crate::debug_log::APP_SCOPE,
+                "INFO",
+                "env_check",
+                "cache_hit",
+                &format!(
+                    "force={} single-flight 等锁后命中新缓存（年龄={}s）服务数={}",
+                    q.force,
+                    at.elapsed().as_secs(),
+                    reports.len()
+                ),
+            );
+            return Json(reports.clone());
         }
     }
     // force = 彻底新探：清掉子进程探测缓存（刚装完 JDK/nginx 的复检不允许
-    // 被 60s 内的旧探测结果污染），再进入重建。非 force 重建时探测条目与
-    // 报告缓存同窗长（60s），此处自然同批过期，无需额外清。
+    // 被 60s 内的旧探测结果污染），再进入重建。非 force 只在缓存完全不存在时
+    // 走到这里（有缓存直接返回），探测条目按自身 60s 短窗自然失效。
     if q.force {
         state.probes.clear();
     }
@@ -2004,11 +2112,7 @@ pub async fn env_check_all(
             let handles: Vec<_> = st
                 .registry
                 .iter()
-                .map(|d| {
-                    s.spawn(move || {
-                        environment::check_service_env_with(d, deps, Some(cache))
-                    })
-                })
+                .map(|d| s.spawn(move || environment::check_service_env_with(d, deps, Some(cache))))
                 .collect();
             handles
                 .into_iter()
@@ -2019,20 +2123,24 @@ pub async fn env_check_all(
     .await;
     // 检测结论全量留痕：耗时 + 通过/警告/失败计数 + 非 Pass 服务的逐项明细。
     // 「环境检查明明是绿的为什么起不来」「明明装了为什么报红」都靠这一行还原现场。
-    let (warn_ids, fail_ids): (Vec<String>, Vec<String>) = reports.iter().fold(
-        (Vec::new(), Vec::new()),
-        |(mut w, mut f), r| match r.overall {
-            environment::CheckStatus::Warn => {
-                w.push(r.id.clone());
-                (w, f)
-            }
-            environment::CheckStatus::Fail => {
-                f.push(r.id.clone());
-                (w, f)
-            }
-            environment::CheckStatus::Pass => (w, f),
-        },
-    );
+    let (warn_ids, fail_ids): (Vec<String>, Vec<String>) =
+        reports
+            .iter()
+            .fold((Vec::new(), Vec::new()), |(mut w, mut f), r| {
+                match r.overall {
+                    environment::CheckStatus::Warn => {
+                        w.push(r.id.clone());
+                        (w, f)
+                    }
+                    environment::CheckStatus::Fail => {
+                        f.push(r.id.clone());
+                        (w, f)
+                    }
+                    environment::CheckStatus::Pass => (w, f),
+                    // 等待上游（依赖未就绪）：不进警告/失败计数——它不是缺陷
+                    environment::CheckStatus::Waiting => (w, f),
+                }
+            });
     let detail = reports
         .iter()
         .filter(|r| r.overall != environment::CheckStatus::Pass)
@@ -2070,6 +2178,8 @@ pub async fn env_check_all(
         ),
     );
     *state.env_cache.lock().unwrap() = Some((Instant::now(), reports.clone()));
+    // 持久化：下次应用重启进页面直接读这份缓存，不再全量重探
+    crate::ops::env_report_store::save(&reports);
     Json(reports)
 }
 
@@ -2119,11 +2229,13 @@ pub async fn service_refresh(
             }
         ),
     );
-    // 同步进全量缓存对应项（与 env_check 相同口径，保持单服务/全量视图一致）
+    // 同步进全量缓存对应项（与 env_check 相同口径，保持单服务/全量视图一致），
+    // 并回写磁盘持久缓存：启停后的单服务新结论跨重启也直接可用
     if let Some((_, reports)) = state.env_cache.lock().unwrap().as_mut() {
         if let Some(slot) = reports.iter_mut().find(|r| r.id == report.id) {
             *slot = report.clone();
         }
+        crate::ops::env_report_store::save(reports);
     }
     Ok(Json(serde_json::json!({ "status": status, "env": report })))
 }

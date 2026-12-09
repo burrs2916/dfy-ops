@@ -5,13 +5,11 @@
 //!
 //! 参考 biosphere-terminal-app 的 infra/logging/debug_log.rs。
 //!
-//! 多路径写入（和 biosphere 完全一致的策略）：
-//!     1. dirs_next::data_local_dir  （Windows = %LOCALAPPDATA%\identifier\debug.log，
-//!        macOS = ~/Library/Application Support/identifier/debug.log）——永远有写权限
-//!     2. APPDATA 兜底（Windows）
-//!     3. exe 同级目录——用户最直觉找的位置，但 Program Files 下可能无权限
-//! 三处都写，总有一处成功。用户看 stdout 里 tracing 输出的路径也行，
-//! 找 exe 旁边也行。
+//! 单文件写入（解析链在 lib.rs::resolve_debug_log_paths，运行期只有一个 debug.log）：
+//!     dirs_next::data_local_dir  （Windows = %LOCALAPPDATA%\identifier\debug.log，
+//!     macOS = ~/Library/Application Support/identifier/debug.log）——永远有写权限。
+//!     历史曾是「多路径同时写」（LOCALAPPDATA/APPDATA/exe 同级各一份、内容相同），
+//!     2026-12-09 按用户要求收敛为单文件，兜底只在解析期逐级退让。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -77,7 +75,10 @@ pub fn write_line(path: &Path, message: &str) -> std::io::Result<()> {
     // 超 5MB 先截断
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() >= DEBUG_LOG_MAX_SIZE {
-            let _ = std::fs::OpenOptions::new().write(true).truncate(true).open(path);
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(path);
         }
     }
 
@@ -262,7 +263,9 @@ fn clamp(value: &str, max: usize) -> String {
 pub fn redact(value: &str, secrets: &[&str]) -> String {
     let mut out = value.to_string();
     for secret in secrets {
-        if secret.len() < 3 { continue; }
+        if secret.len() < 3 {
+            continue;
+        }
         if out.contains(secret) {
             out = out.replace(secret, "***REDACTED***");
         }

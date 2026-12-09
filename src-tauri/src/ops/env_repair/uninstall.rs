@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
-use super::{EnvCache, RepairState};
 #[cfg(target_os = "windows")]
-use super::{finish, JDK_MANAGED_HOME, managed_java_home, remove_user_path_entry, runas_wait, service_spec};
-
+use super::{
+    finish, managed_java_home, remove_user_path_entry, runas_wait, service_spec, JDK_MANAGED_HOME,
+};
+use super::{EnvCache, RepairState};
 
 // ===== 卸载 / 维护（mysql/redis：停服务 → 注销服务 → 可选删目录；java：MSI 静默卸载） =====
 
@@ -56,7 +57,8 @@ fn java_product_name(display: &str) -> bool {
         || d.contains("openjdk")
         || d.contains("jdk")
         || d.contains("jre")
-        || (d.contains("java") && (d.contains("se ") || d.contains("update") || d.contains("development")))
+        || (d.contains("java")
+            && (d.contains("se ") || d.contains("update") || d.contains("development")))
 }
 
 /// DisplayName 是否为 MySQL MSI 产品（MySQL Installer 装的 Server/Connector 等）。
@@ -92,12 +94,16 @@ fn msi_uninstall_entries(pred: fn(&str) -> bool) -> Vec<(String, String)> {
             continue;
         };
         for name in root.enum_keys().flatten() {
-            let Ok(k) = root.open_subkey(&name) else { continue };
+            let Ok(k) = root.open_subkey(&name) else {
+                continue;
+            };
             let dn = k.get_value::<String, _>("DisplayName").unwrap_or_default();
             if dn.is_empty() || !pred(&dn) {
                 continue;
             }
-            let us = k.get_value::<String, _>("UninstallString").unwrap_or_default();
+            let us = k
+                .get_value::<String, _>("UninstallString")
+                .unwrap_or_default();
             if let Some(guid) = extract_msi_guid(&us) {
                 if !out.iter().any(|(_, g)| g == &guid) {
                     out.push((dn, guid));
@@ -171,8 +177,16 @@ pub fn start_uninstall(
 ) -> Result<(), String> {
     if !matches!(
         target,
-        "mysql" | "redis" | "java" | "nginx" | "dfy-backend" | "dfy-ui" | "edge-conductor"
-            | "gateway-console" | "greptime" | "dfy-spatial"
+        "mysql"
+            | "redis"
+            | "java"
+            | "nginx"
+            | "dfy-backend"
+            | "dfy-ui"
+            | "edge-conductor"
+            | "gateway-console"
+            | "greptime"
+            | "dfy-spatial"
     ) {
         return Err(format!(
             "{} 不支持平台内卸载（当前覆盖 MySQL/Redis/Java/Nginx/DFY 后端/DFY 前端/边缘计算/Gateway Console/GreptimeDB 时序库/空间数据系统），请使用 AI 方案或控制面板手动卸载",
@@ -193,7 +207,16 @@ pub fn start_uninstall(
         job.logs.clear();
     }
     tokio::spawn(async move {
-        run_uninstall(state, target, remove_data, install_dir, config_dir, procs, env_cache).await;
+        run_uninstall(
+            state,
+            target,
+            remove_data,
+            install_dir,
+            config_dir,
+            procs,
+            env_cache,
+        )
+        .await;
     });
     Ok(())
 }
@@ -231,16 +254,26 @@ async fn run_nsis_app_uninstall(
     use std::time::Instant;
     let label = crate::ops::resource::target_label("dfy-spatial");
     let t0 = Instant::now();
-    state.log(format!("开始卸载 {label}（NSIS 卸载器，静默模式，需 UAC 确认）"));
+    state.log(format!(
+        "开始卸载 {label}（NSIS 卸载器，静默模式，需 UAC 确认）"
+    ));
     state.patch(|j| j.stage = "uninstall".into());
 
     // 服务定义取产品名/进程名（services.toml 覆盖优先，与检测同一事实来源）
     let def = crate::ops::registry::services_with_override(std::path::Path::new(&config_dir))
         .into_iter()
         .find(|d| d.id == "dfy-spatial");
-    let (products, names) = def.map(|d| (d.product_names, d.process_names)).unwrap_or_default();
+    let (products, names) = def
+        .map(|d| (d.product_names, d.process_names))
+        .unwrap_or_default();
     if products.is_empty() && names.is_empty() {
-        finish(state.clone(), env_cache, false, format!("{label} 服务定义缺失，无法定位卸载条目")).await;
+        finish(
+            state.clone(),
+            env_cache,
+            false,
+            format!("{label} 服务定义缺失，无法定位卸载条目"),
+        )
+        .await;
         return;
     }
 
@@ -315,10 +348,11 @@ async fn run_nsis_app_uninstall(
         Ok(o) if o.status.success() || o.status.code().is_none() => {
             for _ in 0..30 {
                 let p = products.clone();
-                let installed =
-                    tokio::task::spawn_blocking(move || crate::ops::appdetect::is_installed(&p, &[]))
-                        .await
-                        .unwrap_or(true);
+                let installed = tokio::task::spawn_blocking(move || {
+                    crate::ops::appdetect::is_installed(&p, &[])
+                })
+                .await
+                .unwrap_or(true);
                 if !installed {
                     ok = true;
                     break;
@@ -326,13 +360,18 @@ async fn run_nsis_app_uninstall(
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
             if !ok {
-                err = format!("{label} 卸载命令已执行但卸载条目仍在（UAC 可能被拒绝，或卸载器需要交互确认）");
+                err = format!(
+                    "{label} 卸载命令已执行但卸载条目仍在（UAC 可能被拒绝，或卸载器需要交互确认）"
+                );
             }
         }
         Ok(o) => {
             err = format!(
                 "卸载器执行失败（退出码 {}）：{}",
-                o.status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+                o.status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".into()),
                 String::from_utf8_lossy(&o.stderr).trim()
             );
         }
@@ -346,9 +385,9 @@ async fn run_nsis_app_uninstall(
             if data_dir.exists() {
                 match std::fs::remove_dir_all(&data_dir) {
                     Ok(_) => state.log(format!("已删除应用数据目录：{}", data_dir.display())),
-                    Err(e) => {
-                        state.log(format!("⚠ 删除应用数据目录失败：{e}（目录被占用，可重启后手动删）"))
-                    }
+                    Err(e) => state.log(format!(
+                        "⚠ 删除应用数据目录失败：{e}（目录被占用，可重启后手动删）"
+                    )),
                 }
             }
         }
@@ -363,7 +402,11 @@ async fn run_nsis_app_uninstall(
         state.log(format!(
             "{label} 已卸载（用时 {:.0}s{}）",
             t0.elapsed().as_secs(),
-            if remove_data { "，含本机数据" } else { "" }
+            if remove_data {
+                "，含本机数据"
+            } else {
+                ""
+            }
         ));
     }
     crate::ops_events::record(
@@ -371,7 +414,11 @@ async fn run_nsis_app_uninstall(
         "dfy-spatial",
         "uninstall",
         ok,
-        if ok { "NSIS 静默卸载" } else { err.as_str() },
+        if ok {
+            "NSIS 静默卸载"
+        } else {
+            err.as_str()
+        },
     );
     finish(state, env_cache, ok, err).await;
 }
@@ -441,7 +488,9 @@ async fn run_flat_dir_uninstall(
         return;
     }
     if is_backend {
-        state.log("提示：卸载后 Nginx 反代 /admin-api/ 将返回 502，前端页面不可用（重新安装后恢复）");
+        state.log(
+            "提示：卸载后 Nginx 反代 /admin-api/ 将返回 502，前端页面不可用（重新安装后恢复）",
+        );
     } else if is_gateway {
         state.log("提示：卸载后边缘网关控制台（4200）页面将不可用（重新安装后恢复）");
     } else {
@@ -542,17 +591,14 @@ async fn run_flat_dir_uninstall(
     // ===== 复核：目录消失 = 卸载成功 =====
     state.patch(|j| j.stage = "verify".into());
     let dir_gone = !std::path::Path::new(&install_dir).is_dir();
-    let residue = is_backend
-        && crate::api::handlers_repair::port_holder(48085).is_some();
+    let residue = is_backend && crate::api::handlers_repair::port_holder(48085).is_some();
     let dir = install_dir.clone();
     crate::debug_log::entry(
         crate::debug_log::APP_SCOPE,
         if dir_gone { "INFO" } else { "ERROR" },
         "uninstall",
         target,
-        &format!(
-            "复核：目录已删除={dir_gone} 后端残留监听={residue} dir={dir}"
-        ),
+        &format!("复核：目录已删除={dir_gone} 后端残留监听={residue} dir={dir}"),
     );
     if dir_gone {
         state.log(format!("{label} 已卸载：安装目录已删除，安装痕迹清零"));
@@ -565,7 +611,9 @@ async fn run_flat_dir_uninstall(
             state,
             env_cache,
             false,
-            format!("卸载未完成：目录 {install_dir} 仍存在（可能被资源管理器占用），请关闭占用后重试"),
+            format!(
+                "卸载未完成：目录 {install_dir} 仍存在（可能被资源管理器占用），请关闭占用后重试"
+            ),
         )
         .await;
     }
@@ -590,7 +638,11 @@ async fn run_edge_uninstall(
     state.log(format!(
         "当前状态：安装目录 {}，edgecd-daemon 进程 {}",
         if dir_exists { "存在" } else { "不存在" },
-        if proc_up { "运行中（将先停止）" } else { "未运行" }
+        if proc_up {
+            "运行中（将先停止）"
+        } else {
+            "未运行"
+        }
     ));
     if !dir_exists {
         finish(
@@ -610,9 +662,7 @@ async fn run_edge_uninstall(
         state.log("边缘计算运行中 → 先停止 edgecd-daemon 进程…");
         // stop_deep：平台重启过/外部拉起时无句柄，按 8084/8085 兜底强杀
         if let Err(e) = procs.stop_deep("edge-conductor", &[8084, 8085]) {
-            state.log(format!(
-                "停止指令执行失败：{e}（复核仍会确认进程镜像）"
-            ));
+            state.log(format!("停止指令执行失败：{e}（复核仍会确认进程镜像）"));
         }
     } else {
         state.log("边缘计算未在运行，跳过进程停止");
@@ -675,17 +725,23 @@ async fn run_edge_uninstall(
     let residue = crate::api::handlers_repair::image_running("edgecd-daemon.exe");
     crate::debug_log::entry(
         crate::debug_log::APP_SCOPE,
-        if dir_gone && !residue { "INFO" } else { "ERROR" },
+        if dir_gone && !residue {
+            "INFO"
+        } else {
+            "ERROR"
+        },
         "uninstall",
         "edge-conductor",
-        &format!(
-            "复核：目录已删除={dir_gone} 进程残留={residue} dir={install_dir}"
-        ),
+        &format!("复核：目录已删除={dir_gone} 进程残留={residue} dir={install_dir}"),
     );
     if dir_gone {
-        state.log(format!("{label} 已卸载：安装目录已删除（含 greptimedb 时序库），安装痕迹清零"));
+        state.log(format!(
+            "{label} 已卸载：安装目录已删除（含 greptimedb 时序库），安装痕迹清零"
+        ));
         if residue {
-            state.log("警告：edgecd-daemon.exe 仍在运行——可能是非平台拉起的实例，请到任务管理器确认");
+            state.log(
+                "警告：edgecd-daemon.exe 仍在运行——可能是非平台拉起的实例，请到任务管理器确认",
+            );
         }
         finish(state, env_cache, true, String::new()).await;
     } else {
@@ -720,7 +776,11 @@ async fn run_greptimedb_uninstall(
     state.log(format!(
         "当前状态：时序库目录 {}，greptime 子进程 {}",
         if dir_exists { "存在" } else { "不存在" },
-        if proc_up { "运行中（将先停止）" } else { "未运行" }
+        if proc_up {
+            "运行中（将先停止）"
+        } else {
+            "未运行"
+        }
     ));
     if !dir_exists {
         finish(
@@ -814,15 +874,17 @@ async fn run_greptimedb_uninstall(
     let residue = crate::api::handlers_repair::image_running("greptime.exe");
     crate::debug_log::entry(
         crate::debug_log::APP_SCOPE,
-        if dir_gone && !residue { "INFO" } else { "ERROR" },
+        if dir_gone && !residue {
+            "INFO"
+        } else {
+            "ERROR"
+        },
         "uninstall",
         "greptime",
         &format!("复核：目录已删除={dir_gone} 进程残留={residue} dir={install_dir}"),
     );
     if dir_gone {
-        state.log(format!(
-            "{label} 已卸载：时序库目录已删除，安装痕迹清零"
-        ));
+        state.log(format!("{label} 已卸载：时序库目录已删除，安装痕迹清零"));
         if residue {
             state.log("警告：greptime.exe 仍在运行——请到任务管理器手动结束后再重试");
         }
@@ -868,13 +930,12 @@ async fn run_uninstall(
     // 指向的目录消失，页面 404——都提示但不阻止（用户主动行为）。
     if matches!(target, "dfy-backend" | "dfy-ui" | "gateway-console") {
         // gateway 卸载要按带本机覆盖的注册表定位 Nginx 目录（摘 4200 托管块用）
-        let nginx_dir = crate::ops::registry::services_with_override(std::path::Path::new(
-            &config_dir,
-        ))
-        .into_iter()
-        .find(|d| d.id == "nginx")
-        .map(|d| d.install_dir)
-        .unwrap_or_else(|| "C:/services/nginx".to_string());
+        let nginx_dir =
+            crate::ops::registry::services_with_override(std::path::Path::new(&config_dir))
+                .into_iter()
+                .find(|d| d.id == "nginx")
+                .map(|d| d.install_dir)
+                .unwrap_or_else(|| "C:/services/nginx".to_string());
         run_flat_dir_uninstall(state, target, install_dir, nginx_dir, procs, env_cache).await;
         return;
     }
@@ -894,7 +955,9 @@ async fn run_uninstall(
     }
     let label = crate::ops::resource::target_label(target);
     let (svc, _port) = service_spec(target).unwrap();
-    state.log(format!("开始卸载 {label}（服务 {svc}，目录 {install_dir}）"));
+    state.log(format!(
+        "开始卸载 {label}（服务 {svc}，目录 {install_dir}）"
+    ));
 
     // ===== 数据安全闸门：mysql 勾选删数据时，先备份全部非系统数据库为 SQL 文件 =====
     // 备份失败 = 数据可能无法恢复 → 直接中止删除（数据分毫不动），绝无侥幸
@@ -929,7 +992,13 @@ async fn run_uninstall(
                 return;
             }
             Err(e) => {
-                finish(state, env_cache, false, format!("备份任务异常，已中止删除：{e}")).await;
+                finish(
+                    state,
+                    env_cache,
+                    false,
+                    format!("备份任务异常，已中止删除：{e}"),
+                )
+                .await;
                 return;
             }
         }
@@ -938,7 +1007,9 @@ async fn run_uninstall(
     // MySQL「完全清理」：机器上可能有外部 MSI 安装（MySQL Installer 装的 Server），
     // 一并枚举后静默卸载，不留注册表产品残留
     let msi_entries = if target == "mysql" {
-        tokio::task::spawn_blocking(mysql_msi_entries).await.unwrap_or_default()
+        tokio::task::spawn_blocking(mysql_msi_entries)
+            .await
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -952,7 +1023,9 @@ async fn run_uninstall(
     // 前置探测：无服务、无目录、无 MSI 条目 = 没装过，不用折腾 UAC
     let svc_installed = {
         let s = svc;
-        tokio::task::spawn_blocking(move || service_exists(s)).await.unwrap_or(false)
+        tokio::task::spawn_blocking(move || service_exists(s))
+            .await
+            .unwrap_or(false)
     };
     let dir_exists = std::path::Path::new(&install_dir).is_dir();
     if !svc_installed && !dir_exists && msi_entries.is_empty() {
@@ -966,7 +1039,9 @@ async fn run_uninstall(
         return;
     }
     if svc_installed {
-        state.log(format!("检测到 Windows 服务 {svc}，将停止并注销… 请在 UAC 弹窗中点击「是」…"));
+        state.log(format!(
+            "检测到 Windows 服务 {svc}，将停止并注销… 请在 UAC 弹窗中点击「是」…"
+        ));
     }
 
     state.patch(|j| j.stage = "uninstall".into());
@@ -980,7 +1055,11 @@ async fn run_uninstall(
     // 进程未退出（InnoDB 落盘慢、服务 STOP_PENDING）就 sc delete 会得到
     // 「服务已标记为删除」而失败，目录也会因文件被占用删不掉——优雅停服后
     // 强杀残留进程，等句柄释放再注销
-    let proc_image = if target == "mysql" { "mysqld.exe" } else { "redis-server.exe" };
+    let proc_image = if target == "mysql" {
+        "mysqld.exe"
+    } else {
+        "redis-server.exe"
+    };
     parts.push(format!("taskkill /f /im {proc_image}"));
     // ping 当 sleep：timeout 命令在部分非交互上下文会拒绝等待
     parts.push("ping -n 3 127.0.0.1 >nul".to_string());
@@ -991,7 +1070,8 @@ async fn run_uninstall(
         parts.push(r#"rmdir /s /q "C:\ProgramData\MySQL""#.to_string());
     }
     let script = parts.join(" & ");
-    let run = tokio::task::spawn_blocking(move || runas_wait("cmd.exe", &format!("/c {script}"))).await;
+    let run =
+        tokio::task::spawn_blocking(move || runas_wait("cmd.exe", &format!("/c {script}"))).await;
     match run {
         Ok(Ok(())) => {}
         Ok(Err(e)) => state.log(format!("清理命令返回：{e}（将以实际状态复核）")),
@@ -1020,14 +1100,18 @@ async fn run_uninstall(
     };
     let dir_gone = !std::path::Path::new(&install_dir).exists();
     let msi_gone = if target == "mysql" {
-        tokio::task::spawn_blocking(|| mysql_msi_entries().is_empty()).await.unwrap_or(true)
+        tokio::task::spawn_blocking(|| mysql_msi_entries().is_empty())
+            .await
+            .unwrap_or(true)
     } else {
         true
     };
     if svc_gone && msi_gone && (!remove_data || dir_gone) {
         state.log("卸载完成");
         if !remove_data {
-            state.log(format!("已保留程序与数据目录 {install_dir}（重装可复用数据）"));
+            state.log(format!(
+                "已保留程序与数据目录 {install_dir}（重装可复用数据）"
+            ));
         }
         state.log("请点击「重新检查」刷新环境状态");
         finish(state, env_cache, true, String::new()).await;
@@ -1052,7 +1136,9 @@ async fn run_uninstall(
 #[cfg(target_os = "windows")]
 async fn run_java_uninstall(state: Arc<RepairState>, env_cache: EnvCache) {
     state.log("正在枚举本机 MSI 方式安装的 Java/JDK 条目…");
-    let entries = tokio::task::spawn_blocking(java_msi_entries).await.unwrap_or_default();
+    let entries = tokio::task::spawn_blocking(java_msi_entries)
+        .await
+        .unwrap_or_default();
     // 与安装/探测同口径：覆盖嵌套布局（Temurin zip 解压后 bin 不在顶层），
     // 只查顶层 bin 会把嵌套安装误判成「无安装痕迹」而拒绝卸载
     let managed = managed_java_home().is_some();
@@ -1071,7 +1157,9 @@ async fn run_java_uninstall(state: Arc<RepairState>, env_cache: EnvCache) {
         state.log(format!("待卸载（MSI）：{dn}"));
     }
     if managed {
-        state.log(format!("待删除（免安装）：平台 JDK 目录 {JDK_MANAGED_HOME}"));
+        state.log(format!(
+            "待删除（免安装）：平台 JDK 目录 {JDK_MANAGED_HOME}"
+        ));
     }
     state.log("将清除用户级 JAVA_HOME 并从用户 PATH 移除平台 JDK… 请在 UAC 弹窗中点击「是」…");
     // 记录卸载前的托管主目录（删除后 managed_java_home 探测不到，PATH 清理要用）
@@ -1085,7 +1173,8 @@ async fn run_java_uninstall(state: Arc<RepairState>, env_cache: EnvCache) {
     parts.push(format!("rmdir /s /q \"{JDK_MANAGED_HOME}\""));
     parts.push("reg delete HKCU\\Environment /v JAVA_HOME /f".to_string());
     let script = parts.join(" & ");
-    let run = tokio::task::spawn_blocking(move || runas_wait("cmd.exe", &format!("/c {script}"))).await;
+    let run =
+        tokio::task::spawn_blocking(move || runas_wait("cmd.exe", &format!("/c {script}"))).await;
     match run {
         Ok(Ok(())) => {}
         Ok(Err(e)) => state.log(format!("清理命令返回：{e}（将以实际状态复核）")),
@@ -1107,7 +1196,9 @@ async fn run_java_uninstall(state: Arc<RepairState>, env_cache: EnvCache) {
 
     // ===== 复核 =====
     state.patch(|j| j.stage = "verify".into());
-    let after = tokio::task::spawn_blocking(java_msi_entries).await.unwrap_or_default();
+    let after = tokio::task::spawn_blocking(java_msi_entries)
+        .await
+        .unwrap_or_default();
     let dir_gone = managed_java_home().is_none();
     if after.is_empty() && dir_gone {
         state.log("卸载完成：MSI 条目已清空，平台免安装目录已删除，JAVA_HOME 与 PATH 条目已清理");
@@ -1176,7 +1267,11 @@ async fn run_nginx_uninstall(
     state.log(format!(
         "当前状态：Windows 服务 {}，服务 {}，nginx.exe 进程 {}，安装目录 {}",
         if svc_exists { "存在" } else { "未注册" },
-        if svc_running { "运行中" } else { "已停止" },
+        if svc_running {
+            "运行中"
+        } else {
+            "已停止"
+        },
         if proc_running { "存在" } else { "不存在" },
         if dir_exists { "存在" } else { "不存在" },
     ));
@@ -1221,7 +1316,8 @@ async fn run_nginx_uninstall(
 
     let script = parts.join(" & ");
     state.log("请在 UAC 弹窗中点击「是」…");
-    let run = tokio::task::spawn_blocking(move || runas_wait("cmd.exe", &format!("/c {script}"))).await;
+    let run =
+        tokio::task::spawn_blocking(move || runas_wait("cmd.exe", &format!("/c {script}"))).await;
     match run {
         Ok(Ok(())) => {}
         Ok(Err(e)) => state.log(format!("清理命令返回：{e}（将以实际状态复核）")),
@@ -1291,7 +1387,10 @@ async fn run_nginx_uninstall(
 /// 卸载时保留数据 → 重装复用时必须跳过 --initialize-insecure（目录非空会失败）。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(super) fn mysql_data_initialized(home: &str) -> bool {
-    std::path::Path::new(home).join("data").join("mysql").is_dir()
+    std::path::Path::new(home)
+        .join("data")
+        .join("mysql")
+        .is_dir()
 }
 
 /// UNIX 秒 → UTC "YYYYmmdd-HHMMSS"（civil_from_days 算法，不引时间库）。
@@ -1321,7 +1420,10 @@ pub(crate) fn timestamp_utc(secs: u64) -> String {
 /// mysqldump 候选：平台目录顶层 bin → 嵌套子目录 → MSI 常见位 → PATH。
 pub(crate) fn mysqldump_candidates(install_dir: &str) -> Vec<String> {
     let bin = |base: &std::path::Path| {
-        base.join("bin").join("mysqldump.exe").to_string_lossy().to_string()
+        base.join("bin")
+            .join("mysqldump.exe")
+            .to_string_lossy()
+            .to_string()
     };
     let root = std::path::Path::new(install_dir);
     let mut out = vec![bin(root)];
@@ -1334,7 +1436,9 @@ pub(crate) fn mysqldump_candidates(install_dir: &str) -> Vec<String> {
         }
     }
     for v in ["8.4", "8.0", "5.7"] {
-        out.push(format!(r"C:\Program Files\MySQL\MySQL Server {v}\bin\mysqldump.exe"));
+        out.push(format!(
+            r"C:\Program Files\MySQL\MySQL Server {v}\bin\mysqldump.exe"
+        ));
     }
     out.push("mysqldump.exe".into());
     out
@@ -1375,7 +1479,10 @@ fn mysql_auth_args(port: u16, user: &str, password: &str) -> Vec<String> {
 /// 为单个 SQL 文件，落 <工作目录>/backups。服务未运行时先经 UAC 启动。任何一步
 /// 失败都返回 Err（调用方据此中止删除——宁可卸载不成，不可数据白丢）。
 #[cfg(target_os = "windows")]
-fn backup_mysql_before_delete(install_dir: &str, config_dir: &str) -> Result<Option<String>, String> {
+fn backup_mysql_before_delete(
+    install_dir: &str,
+    config_dir: &str,
+) -> Result<Option<String>, String> {
     // 1. 定位 mysqldump 与同目录 mysql.exe 客户端
     let dump_exe = mysqldump_candidates(install_dir)
         .into_iter()
@@ -1402,7 +1509,11 @@ fn backup_mysql_before_delete(install_dir: &str, config_dir: &str) -> Result<Opt
             if c.contains('\\') {
                 std::path::Path::new(&c).is_file()
             } else {
-                std::process::Command::new(&c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+                std::process::Command::new(&c)
+                    .arg("--version")
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
             }
         })
         .map(|p| mysql_client_from_dump(&p))
@@ -1453,7 +1564,8 @@ fn backup_mysql_before_delete(install_dir: &str, config_dir: &str) -> Result<Opt
     // 4. 按库导出：--databases 带建库语句；--single-transaction 一致性快照不锁库；
     //    --result-file 直写文件避免 shell 重定向的编码问题（UTF-8 原样落盘）
     let backup_dir = std::path::Path::new(config_dir).join("backups");
-    std::fs::create_dir_all(&backup_dir).map_err(|e| format!("创建备份目录 {} 失败：{e}", backup_dir.display()))?;
+    std::fs::create_dir_all(&backup_dir)
+        .map_err(|e| format!("创建备份目录 {} 失败：{e}", backup_dir.display()))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -1524,7 +1636,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("data").join("mysql")).unwrap();
         assert!(mysql_data_initialized(tmp.to_str().unwrap()));
-        let partial = std::env::temp_dir().join(format!("dfy-mysql-partial-{}", std::process::id()));
+        let partial =
+            std::env::temp_dir().join(format!("dfy-mysql-partial-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&partial);
         std::fs::create_dir_all(partial.join("data")).unwrap();
         assert!(!mysql_data_initialized(partial.to_str().unwrap()));

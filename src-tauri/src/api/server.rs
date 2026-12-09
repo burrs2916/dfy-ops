@@ -240,14 +240,23 @@ pub fn router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/api/health", axum::routing::get(handlers::server_health))
-        .route("/api/diagnostics", axum::routing::get(handlers::diagnostics))
+        .route(
+            "/api/diagnostics",
+            axum::routing::get(handlers::diagnostics),
+        )
         .route(
             "/api/diagnostics/open-log-dir",
             axum::routing::post(handlers::diagnostics_open_log_dir),
         )
         .route("/api/services", axum::routing::get(handlers::list_services))
-        .route("/api/ops-events", axum::routing::get(handlers_repair::ops_events_list))
-        .route("/api/ops-events", axum::routing::delete(handlers_repair::ops_events_clear))
+        .route(
+            "/api/ops-events",
+            axum::routing::get(handlers_repair::ops_events_list),
+        )
+        .route(
+            "/api/ops-events",
+            axum::routing::delete(handlers_repair::ops_events_clear),
+        )
         .route(
             "/api/ops-events/:id",
             axum::routing::delete(handlers_repair::ops_events_delete),
@@ -323,7 +332,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         // 云端服务外部化配置（config/application-local.yaml）：读 / 原子写回
         .route(
             "/api/services/:id/external-config",
-            axum::routing::get(handlers::external_config_get).post(handlers::external_config_update),
+            axum::routing::get(handlers::external_config_get)
+                .post(handlers::external_config_update),
         )
         // 打开服务配置所在目录（文件管理器定位，只读便利操作）
         .route(
@@ -331,7 +341,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             axum::routing::post(handlers::open_config_dir),
         )
         // 一键打开平台页面（按 nginx 实际监听端口生成 URL，默认浏览器打开）
-        .route("/api/platform/open", axum::routing::post(handlers::platform_open))
+        .route(
+            "/api/platform/open",
+            axum::routing::post(handlers::platform_open),
+        )
         // 一键诊断快照（版本+服务状态+端口占用+最近事件，复制给维护方即可定位）
         .route(
             "/api/diagnostics/snapshot",
@@ -403,10 +416,19 @@ pub fn router(state: Arc<AppState>) -> Router {
             axum::routing::post(handlers_repair::java_env_fix),
         )
         // 数据库运维中心（MySQL）：SQL 控制台 / 库表浏览 / 用户权限 / 密码托管
-        .route("/api/mysql/overview", axum::routing::get(handlers_mysql::overview))
+        .route(
+            "/api/mysql/overview",
+            axum::routing::get(handlers_mysql::overview),
+        )
         .route("/api/mysql/exec", axum::routing::post(handlers_mysql::exec))
-        .route("/api/mysql/tables", axum::routing::get(handlers_mysql::tables))
-        .route("/api/mysql/users", axum::routing::get(handlers_mysql::users))
+        .route(
+            "/api/mysql/tables",
+            axum::routing::get(handlers_mysql::tables),
+        )
+        .route(
+            "/api/mysql/users",
+            axum::routing::get(handlers_mysql::users),
+        )
         .route(
             "/api/mysql/create-user",
             axum::routing::post(handlers_mysql::create_user),
@@ -420,9 +442,18 @@ pub fn router(state: Arc<AppState>) -> Router {
             axum::routing::get(handlers_mysql::credential),
         )
         // 库/表维护：建删库（删前自动备份）、表结构/DDL、数据分页、表操作、会话管理
-        .route("/api/mysql/create-db", axum::routing::post(handlers_mysql::create_db))
-        .route("/api/mysql/drop-db", axum::routing::post(handlers_mysql::drop_db))
-        .route("/api/mysql/columns", axum::routing::get(handlers_mysql::columns))
+        .route(
+            "/api/mysql/create-db",
+            axum::routing::post(handlers_mysql::create_db),
+        )
+        .route(
+            "/api/mysql/drop-db",
+            axum::routing::post(handlers_mysql::drop_db),
+        )
+        .route(
+            "/api/mysql/columns",
+            axum::routing::get(handlers_mysql::columns),
+        )
         .route("/api/mysql/data", axum::routing::get(handlers_mysql::data))
         .route("/api/mysql/ddl", axum::routing::get(handlers_mysql::ddl))
         .route(
@@ -434,7 +465,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             axum::routing::get(handlers_mysql::processlist),
         )
         .route("/api/mysql/kill", axum::routing::post(handlers_mysql::kill))
-        .route("/api/mysql/drop-user", axum::routing::post(handlers_mysql::drop_user))
+        .route(
+            "/api/mysql/drop-user",
+            axum::routing::post(handlers_mysql::drop_user),
+        )
         // 动态配置：托管连接修正 / 业务用户改密 / 常用参数在线调整（白名单）
         .route(
             "/api/mysql/user-password",
@@ -444,7 +478,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/mysql/credential",
             axum::routing::post(handlers_mysql::update_credential),
         )
-        .route("/api/mysql/variables", axum::routing::get(handlers_mysql::variables))
+        .route(
+            "/api/mysql/variables",
+            axum::routing::get(handlers_mysql::variables),
+        )
         .route(
             "/api/mysql/set-variable",
             axum::routing::post(handlers_mysql::set_variable),
@@ -483,13 +520,19 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         // Redis 远程运维（类 Another Redis Desktop Manager）：凭据托管 /
         // 测试连接 / 总览 / SCAN 遍历 / Key 详情 / 删除 / TTL
-        .route("/api/redis/credential", axum::routing::get(handlers_redis::credential))
+        .route(
+            "/api/redis/credential",
+            axum::routing::get(handlers_redis::credential),
+        )
         .route(
             "/api/redis/credential",
             axum::routing::post(handlers_redis::save_credential),
         )
         .route("/api/redis/test", axum::routing::post(handlers_redis::test))
-        .route("/api/redis/overview", axum::routing::get(handlers_redis::overview))
+        .route(
+            "/api/redis/overview",
+            axum::routing::get(handlers_redis::overview),
+        )
         .route("/api/redis/keys", axum::routing::get(handlers_redis::keys))
         .route(
             "/api/redis/key",
@@ -499,7 +542,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/redis/delete",
             axum::routing::post(handlers_redis::delete_key),
         )
-        .route("/api/redis/ttl", axum::routing::post(handlers_redis::set_ttl))
+        .route(
+            "/api/redis/ttl",
+            axum::routing::post(handlers_redis::set_ttl),
+        )
         .route(
             "/api/settings/app",
             axum::routing::get(handlers::get_app_settings),
@@ -734,7 +780,7 @@ mod tests {
     }
 
     /// env_check_all 的 force 查询参数必须被正确解析：手动「重新检查」依赖它
-    /// 跳过 60s 缓存——参数解析失败会退化成 400，前端复检拿不到任何数据。
+    /// 跳过持久缓存——参数解析失败会退化成 400，前端复检拿不到任何数据。
     #[tokio::test]
     async fn env_check_accepts_force_query() {
         let base = spawn_server().await;
@@ -757,8 +803,9 @@ mod tests {
     /// 否则这类失败在 debug.log 里永远无痕（本项目最关键的日志盲区）。
     #[test]
     fn json_fail_detects_ok_false_with_error() {
-        let msg = json_fail_message(r#"{"ok":false,"error":"SQL 执行失败：连接被拒绝"}"#.as_bytes())
-            .expect("ok=false 必须被识别为业务失败");
+        let msg =
+            json_fail_message(r#"{"ok":false,"error":"SQL 执行失败：连接被拒绝"}"#.as_bytes())
+                .expect("ok=false 必须被识别为业务失败");
         assert!(msg.contains("连接被拒绝"), "应提取 error 字段，实际：{msg}");
     }
 
@@ -810,12 +857,10 @@ mod tests {
 
         let content = std::fs::read_to_string(&file).unwrap_or_default();
         assert!(
-            content
-                .lines()
-                .any(|l| l.contains("phase=api")
-                    && l.contains("evt=http_fail")
-                    && l.contains("/api/health")
-                    && l.contains("403")),
+            content.lines().any(|l| l.contains("phase=api")
+                && l.contains("evt=http_fail")
+                && l.contains("/api/health")
+                && l.contains("403")),
             "403 失败请求必须在 debug.log 留下 [HTTP] 行，实际内容：\n{content}"
         );
 

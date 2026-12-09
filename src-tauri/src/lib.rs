@@ -22,8 +22,8 @@ use tracing_subscriber::EnvFilter;
 /// AppKit 直接把 Dock 图标设为白底 icon.png（仅 debug 构建编译，release 走 bundle icns）。
 #[cfg(all(target_os = "macos", debug_assertions))]
 fn set_dock_icon_dev() {
-    use objc2::MainThreadMarker;
     use objc2::AnyThread;
+    use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSImage};
     use objc2_foundation::NSString;
 
@@ -36,7 +36,8 @@ fn set_dock_icon_dev() {
         tracing::warn!("dev Dock 图标加载失败: {path_str}");
         return;
     };
-    let mtm = MainThreadMarker::new().expect("set_dock_icon_dev 必须在主线程调用（tauri setup 即主线程）");
+    let mtm = MainThreadMarker::new()
+        .expect("set_dock_icon_dev 必须在主线程调用（tauri setup 即主线程）");
     unsafe {
         NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image));
     }
@@ -53,53 +54,61 @@ fn set_dock_icon_dev() {
 #[tauri::command]
 fn uses_custom_titlebar() -> bool {
     static ANCHOR: std::sync::Once = std::sync::Once::new();
-    ANCHOR.call_once(|| {
-        debug_log::write("[anchor] 主线程 IPC 可达（uses_custom_titlebar 已响应）")
-    });
+    ANCHOR
+        .call_once(|| debug_log::write("[anchor] 主线程 IPC 可达（uses_custom_titlebar 已响应）"));
     cfg!(target_os = "windows")
 }
 
-/// 解析 debug.log 写入路径（和 biosphere-terminal-app 的 resolve_debug_log_paths 完全同策略）：
-/// 多路径写入，总有一处能写。
+/// 解析 debug.log 写入路径（单文件；解析链兜底，运行期只写一处）。
 ///
-/// 1. dirs_next::data_local_dir()
-///    跨平台主路径，永远可写
-///    Windows: %LOCALAPPDATA%\dfy-ops\debug.log
-///    macOS:   ~/Library/Application Support/dfy-ops/debug.log
-/// 2. APPDATA 兜底
-///    Windows 仅当 data_local_dir 失败时用
-/// 3. exe 同级目录
-///    用户直觉找的位置，Program Files 下可能无权限
+/// 历史问题（2026-12-09 用户反馈）：旧实现是「多路径写入」——同一条日志同时写
+/// %LOCALAPPDATA%、%APPDATA%、exe 同级三处，Windows 上产生 2-3 份内容完全相同
+/// 的 debug.log，用户看到「两个日志文件内容一样」。data_local_dir 在 Windows/
+/// macOS 上永远有写权限，兜底链只在解析期生效（主路径取不到才逐级退让），
+/// 运行期始终只有一个 debug.log。
+///
+/// 解析顺序：
+/// 1. dirs_next::data_local_dir（Windows = %LOCALAPPDATA%\dfy-ops\debug.log，
+///    macOS = ~/Library/Application Support/dfy-ops/debug.log）——永远有写权限
+/// 2. APPDATA 兜底（Windows 仅当 data_local_dir 失败）
+/// 3. exe 同级目录（用户直觉找的位置；Program Files 下可能无权限，仅前两者都失败才用）
+/// 4. 当前工作目录（最后兜底）
 fn resolve_debug_log_paths() -> debug_log::DebugLogPaths {
-    let mut paths: Vec<PathBuf> = Vec::new();
-
-    // 1. data_local_dir（最稳的主路径）
-    if let Some(local) = dirs_next::data_local_dir() {
-        paths.push(local.join("dfy-ops").join("debug.log"));
-    }
-
-    // 2. APPDATA 兜底（Windows）
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let p = PathBuf::from(&appdata).join("dfy-ops").join("debug.log");
-        if !paths.contains(&p) {
-            paths.push(p);
+    let candidate: Vec<PathBuf> = {
+        let mut v: Vec<PathBuf> = Vec::new();
+        // 1. data_local_dir（最稳的主路径）
+        if let Some(local) = dirs_next::data_local_dir() {
+            v.push(local.join("dfy-ops").join("debug.log"));
         }
-    }
-
-    // 3. exe 同级目录
-    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-        let p = exe_dir.join("debug.log");
-        if !paths.contains(&p) {
-            paths.push(p);
+        // 2. APPDATA 兜底（Windows）
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let p = PathBuf::from(&appdata).join("dfy-ops").join("debug.log");
+            if !v.contains(&p) {
+                v.push(p);
+            }
         }
-    }
-
-    // 4. 兜底：当前工作目录
-    if paths.is_empty() {
-        paths.push(PathBuf::from("debug.log"));
-    }
-
-    std::sync::Arc::new(paths)
+        // 3. exe 同级目录
+        if let Some(exe_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        {
+            let p = exe_dir.join("debug.log");
+            if !v.contains(&p) {
+                v.push(p);
+            }
+        }
+        // 4. 兜底：当前工作目录
+        if v.is_empty() {
+            v.push(PathBuf::from("debug.log"));
+        }
+        v
+    };
+    // 只取第一个（解析链的最高优先级）——单文件，杜绝重复日志
+    let single = candidate
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("debug.log"));
+    std::sync::Arc::new(vec![single])
 }
 
 /// 启动早期清理同名残留实例（仅 Windows）。
@@ -151,7 +160,9 @@ fn enforce_single_instance() {
         debug_log::write(&format!(
             "[single-instance] 检测到同名残留实例 pid={pid}（{name}），强制结束"
         ));
-        let _ = Command::new("taskkill").args(["/F", "/PID", pid.as_str()]).output();
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", pid.as_str()])
+            .output();
     }
     // 有界等待退干净：僵尸窗口没退就开新窗会重现「叠窗 + 未响应」
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -175,7 +186,9 @@ fn enforce_single_instance() {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         // 双写 stdout + debug.log：Windows 发布态无控制台，启动期关键错误
         //（端口绑定失败、API 异常退出）必须落 debug.log 才能被用户拿到
         .with_writer(debug_log::TraceMakeWriter)
@@ -201,7 +214,14 @@ pub fn run() {
             // 运维事件审计（ops-events.jsonl）：与 debug.log 第一优先路径同目录，
             // 启停/安装/卸载事件全部留痕，界面可查
             if let Some(first) = paths.first() {
-                ops_events::init_path(first.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| first.clone()));
+                let log_dir = first
+                    .parent()
+                    .map(|d| d.to_path_buf())
+                    .unwrap_or_else(|| first.clone());
+                ops_events::init_path(log_dir.clone());
+                // 环境检测结果持久化（同源目录）：重启后进页面直接读缓存，
+                // 只有状态更新才 force 重探——不再每次进页面全量重探
+                ops::env_report_store::init_path(log_dir);
             }
             // 在 tracing 里打出所有路径，用户从 stdout 就能看到写哪了
             for (i, p) in paths.iter().enumerate() {
@@ -240,7 +260,11 @@ pub fn run() {
                 ai_models: Arc::new(Mutex::new(AiModelConfig::load(&config_dir))),
                 app_settings: Arc::new(Mutex::new(AppSettings::load(&config_dir))),
                 config_dir,
-                env_cache: Arc::new(Mutex::new(None)),
+                // 启动即载入上次持久化的检测结果：进页面零等待直接渲染；
+                // 只有状态更新（安装/卸载/启停/手动复检）才 force 重探并回写
+                env_cache: Arc::new(Mutex::new(
+                    ops::env_report_store::load().map(|r| (std::time::Instant::now(), r)),
+                )),
                 env_rebuild: Arc::new(tokio::sync::Mutex::new(())),
                 probes: ops::environment::ProbeCache::default(),
                 repair: Arc::new(ops::env_repair::RepairState::default()),

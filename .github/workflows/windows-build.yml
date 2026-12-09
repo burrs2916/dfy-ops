@@ -1,8 +1,9 @@
 name: Windows Build
 
+# 硬约束：仅 v* 标签触发编译与 Release（main 分支推送不自动编译），
+# 与 dfy-ops 控制台 CI 配置模式完全一致。
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
     inputs:

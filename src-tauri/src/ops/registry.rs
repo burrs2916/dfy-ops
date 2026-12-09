@@ -534,7 +534,10 @@ mod tests {
             .find(|d| d.id == "dfy-spatial")
             .expect("dfy-spatial 必须存在");
         assert_eq!(d.name, "空间数据驱动程序");
-        assert_eq!(d.product_names, vec!["鼎飞益矿井喷雾降尘智能管控系统".to_string()]);
+        assert_eq!(
+            d.product_names,
+            vec!["鼎飞益矿井喷雾降尘智能管控系统".to_string()]
+        );
         assert!(d.ports.is_empty() && !d.process_names.is_empty());
     }
 
@@ -546,9 +549,15 @@ mod tests {
     fn builtin_contains_third_party_dependencies() {
         let defs = builtin();
         for id in ["vernemq", "minio", "mysql", "redis", "greptime"] {
-            let d = defs.iter().find(|d| d.id == id).expect("第三方依赖必须内置");
+            let d = defs
+                .iter()
+                .find(|d| d.id == id)
+                .expect("第三方依赖必须内置");
             assert!(d.third_party, "{id} 应标记为 thirdParty");
-            assert!(d.build_cmd.is_none() && d.run_cmd.is_empty(), "{id} 平台不托管启停");
+            assert!(
+                d.build_cmd.is_none() && d.run_cmd.is_empty(),
+                "{id} 平台不托管启停"
+            );
         }
         for id in ["dfy-backend", "dfy-ui", "edge-conductor", "gateway-console"] {
             let d = defs.iter().find(|d| d.id == id).unwrap();
@@ -557,9 +566,18 @@ mod tests {
         }
         for id in ["redis", "vernemq", "minio", "greptime"] {
             let d = defs.iter().find(|d| d.id == id).unwrap();
-            assert!(d.remote_only, "{id} 必须声明为 remoteOnly（安装与维护不再提供本地安装）");
-            assert!(d.install_dir.is_empty(), "{id} 纯远程模式不应残留本地安装目录");
-            assert!(d.process_names.is_empty(), "{id} 纯远程模式不按本机进程判定");
+            assert!(
+                d.remote_only,
+                "{id} 必须声明为 remoteOnly（安装与维护不再提供本地安装）"
+            );
+            assert!(
+                d.install_dir.is_empty(),
+                "{id} 纯远程模式不应残留本地安装目录"
+            );
+            assert!(
+                d.process_names.is_empty(),
+                "{id} 纯远程模式不按本机进程判定"
+            );
         }
     }
 
@@ -588,7 +606,11 @@ mod tests {
         .unwrap();
         let overlay_len = overlay.services.len();
         merge_by_id(&mut base, overlay.services);
-        assert_eq!(base.len(), before + overlay_len - 1, "同 id 替换、新 id 追加");
+        assert_eq!(
+            base.len(),
+            before + overlay_len - 1,
+            "同 id 替换、新 id 追加"
+        );
         assert_eq!(
             base.iter().find(|d| d.id == "dfy-backend").unwrap().name,
             "本机后端",

@@ -372,14 +372,49 @@ fn advance_section(sec: &mut Section, trimmed: &str, indent: usize) {
         "file:" if *sec == Section::Logging => *sec = Section::LogFile,
         "verneMq:" => *sec = Section::VerneMq,
         // 完整模板里的其他段落：全部归入 Other，与托管段彻底隔离
-        "rabbitmq:" | "kafka:" | "quartz:" | "rocketmq:" | "wx:" | "mp:" | "miniapp:"
-        | "config-storage:" | "dfy:" | "captcha:" | "security:" | "access-log:"
-        | "wxa-code:" | "wxa-subscribe-message:" | "justauth:" | "type:" | "cache:"
-        | "pf4j:" | "management:" | "endpoints:" | "web:" | "exposure:" | "lock4j:"
-        | "admin:" | "boot:" | "client:" | "instance:" | "main:" | "autoconfigure:"
-        | "exclude:" | "druid:" | "dynamic:" | "stat-view-servlet:" | "filter:"
-        | "stat:" | "wall:" | "config:" | "jobStore:" | "threadPool:" | "scheduler:"
-        | "properties:" | "jdbc:" | "org:" => *sec = Section::Other,
+        "rabbitmq:"
+        | "kafka:"
+        | "quartz:"
+        | "rocketmq:"
+        | "wx:"
+        | "mp:"
+        | "miniapp:"
+        | "config-storage:"
+        | "dfy:"
+        | "captcha:"
+        | "security:"
+        | "access-log:"
+        | "wxa-code:"
+        | "wxa-subscribe-message:"
+        | "justauth:"
+        | "type:"
+        | "cache:"
+        | "pf4j:"
+        | "management:"
+        | "endpoints:"
+        | "web:"
+        | "exposure:"
+        | "lock4j:"
+        | "admin:"
+        | "boot:"
+        | "client:"
+        | "instance:"
+        | "main:"
+        | "autoconfigure:"
+        | "exclude:"
+        | "druid:"
+        | "dynamic:"
+        | "stat-view-servlet:"
+        | "filter:"
+        | "stat:"
+        | "wall:"
+        | "config:"
+        | "jobStore:"
+        | "threadPool:"
+        | "scheduler:"
+        | "properties:"
+        | "jdbc:"
+        | "org:" => *sec = Section::Other,
         "iot:" | "spring:" => {}
         _ => {}
     }
@@ -595,7 +630,8 @@ pub fn read(install_dir: &Path) -> Result<Option<ExternalConfig>, String> {
     if !path.exists() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
     Ok(Some(parse(&text)))
 }
 
@@ -634,7 +670,10 @@ mod tests {
     fn parse_extracts_all_fields() {
         let c = parse(SAMPLE);
         assert_eq!(c.server_port, "48085");
-        assert_eq!(c.mysql_master_url, "jdbc:mysql://127.0.0.1:3306/dfy-test-db?useSSL=false");
+        assert_eq!(
+            c.mysql_master_url,
+            "jdbc:mysql://127.0.0.1:3306/dfy-test-db?useSSL=false"
+        );
         assert_eq!(c.mysql_username, "root");
         assert_eq!(c.mysql_password, "lili@112357");
         assert_eq!(c.redis_host, "127.0.0.1");
@@ -655,9 +694,17 @@ mod tests {
         assert!(dups[0].contains("password"), "{dups:?}");
         assert!(dups[0].contains("第 5 行"), "{dups:?}");
         // 干净文件零告警；注释行不算键
-        assert!(find_duplicate_keys(SAMPLE).is_empty(), "{:?}", find_duplicate_keys(SAMPLE));
+        assert!(
+            find_duplicate_keys(SAMPLE).is_empty(),
+            "{:?}",
+            find_duplicate_keys(SAMPLE)
+        );
         // master/slave 同名 password 是不同段，不算重复
-        assert!(find_duplicate_keys(TEMPLATE).is_empty(), "{:?}", find_duplicate_keys(TEMPLATE));
+        assert!(
+            find_duplicate_keys(TEMPLATE).is_empty(),
+            "{:?}",
+            find_duplicate_keys(TEMPLATE)
+        );
         // 完整模板里 wx.mp.config-storage.type 与 wx.miniapp.config-storage.type
         // 同名但路径不同——路径跟踪版不误报
         assert!(find_duplicate_keys(TEMPLATE).is_empty());
@@ -668,13 +715,24 @@ mod tests {
     fn parse_full_template_extracts_production_values() {
         let c = parse(TEMPLATE);
         assert_eq!(c.server_port, "48085");
-        assert!(c.mysql_master_url.contains("dfy_base_db"), "{}", c.mysql_master_url);
+        assert!(
+            c.mysql_master_url.contains("dfy_base_db"),
+            "{}",
+            c.mysql_master_url
+        );
         assert_eq!(c.mysql_username, "root");
         assert_eq!(c.mysql_password, "dfy123456");
-        assert!(c.mysql_slave_url.contains("dfy_base_db"), "{}", c.mysql_slave_url);
+        assert!(
+            c.mysql_slave_url.contains("dfy_base_db"),
+            "{}",
+            c.mysql_slave_url
+        );
         assert_eq!(c.redis_host, "192.168.56.101");
         assert_eq!(c.redis_password, "dfy123456");
-        assert_eq!(c.log_file_path, "C:/services/dfy-boot-base/logs/dfy-server.log");
+        assert_eq!(
+            c.log_file_path,
+            "C:/services/dfy-boot-base/logs/dfy-server.log"
+        );
         assert_eq!(c.vernemq_host_url, "tcp://192.168.56.101:18830");
         assert_eq!(c.vernemq_username, "cloud");
         assert_eq!(c.vernemq_password, "key@00");
@@ -687,15 +745,36 @@ mod tests {
         let cfg = parse(TEMPLATE);
         let out = apply(TEMPLATE, &cfg);
         // rabbitmq 段原样（曾因 sec 滞留 Redis 被误改的雷）
-        assert!(out.contains("host: 127.0.0.1 # RabbitMQ 服务的地址"), "rabbit host 被误改");
-        assert!(out.contains("port: 5672 # RabbitMQ 服务的端口"), "rabbit port 被误改");
-        assert!(out.contains("password: rabbit # RabbitMQ 服务的密码"), "rabbit password 被误改");
+        assert!(
+            out.contains("host: 127.0.0.1 # RabbitMQ 服务的地址"),
+            "rabbit host 被误改"
+        );
+        assert!(
+            out.contains("port: 5672 # RabbitMQ 服务的端口"),
+            "rabbit port 被误改"
+        );
+        assert!(
+            out.contains("password: rabbit # RabbitMQ 服务的密码"),
+            "rabbit password 被误改"
+        );
         // 启动必需项透传
-        assert!(out.contains("DruidDataSourceAutoConfigure"), "autoconfigure.exclude 丢失");
-        assert!(out.contains("client-id: ${random.int}"), "iot client-id 丢失");
-        assert!(out.contains("app-id: wx5b23ba7a5589ecbb"), "wx 公众号配置丢失");
+        assert!(
+            out.contains("DruidDataSourceAutoConfigure"),
+            "autoconfigure.exclude 丢失"
+        );
+        assert!(
+            out.contains("client-id: ${random.int}"),
+            "iot client-id 丢失"
+        );
+        assert!(
+            out.contains("app-id: wx5b23ba7a5589ecbb"),
+            "wx 公众号配置丢失"
+        );
         // Redis 段仍是生产值（未被 rabbit 污染）
-        assert!(out.contains("host: 192.168.56.101 # 地址（Redis 为远程部署"), "redis host 被误改");
+        assert!(
+            out.contains("host: 192.168.56.101 # 地址（Redis 为远程部署"),
+            "redis host 被误改"
+        );
         // 幂等：同 cfg 再 apply 文本不变
         assert_eq!(out, apply(&out, &cfg), "apply 不幂等");
     }
@@ -753,6 +832,9 @@ mod tests {
         };
         let c = parse(&apply(SAMPLE, &new));
         assert_eq!(c.server_port, "48086");
-        assert_eq!(c.mysql_master_url, "jdbc:mysql://10.0.0.5:3306/prod?useSSL=true");
+        assert_eq!(
+            c.mysql_master_url,
+            "jdbc:mysql://10.0.0.5:3306/prod?useSSL=true"
+        );
     }
 }

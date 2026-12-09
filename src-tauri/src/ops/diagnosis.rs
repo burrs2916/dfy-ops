@@ -106,6 +106,9 @@ pub fn diagnose(
                     fix_hint: fix,
                 }),
                 CheckStatus::Pass => {}
+                // 等待上游（依赖未就绪）：不是诊断问题——提示会由检测报告
+                // 的「等待上游」状态与 detail 给出，不进 Finding 清单
+                CheckStatus::Waiting => {}
             }
         }
     }
@@ -171,12 +174,18 @@ mod tests {
             .find(|f| matches!(f.severity, Severity::Critical))
             .expect("应有致命发现");
         assert_eq!(fail.service, "svc-x");
-        assert_eq!(fail.fix_hint.as_deref(), Some("winget install -e --id Microsoft.OpenJDK.17"));
+        assert_eq!(
+            fail.fix_hint.as_deref(),
+            Some("winget install -e --id Microsoft.OpenJDK.17")
+        );
 
         let warn = findings
             .iter()
             .find(|f| matches!(f.severity, Severity::Warning))
             .expect("应有警告发现");
-        assert_eq!(warn.fix_hint.as_deref(), Some("winget install -e --id nginx.nginx"));
+        assert_eq!(
+            warn.fix_hint.as_deref(),
+            Some("winget install -e --id nginx.nginx")
+        );
     }
 }

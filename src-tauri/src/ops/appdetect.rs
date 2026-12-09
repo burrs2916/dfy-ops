@@ -128,18 +128,29 @@ pub fn uninstall_entry(_product_tokens: &[String]) -> Option<UninstallEntry> {
 /// 已安装的主程序 exe 路径（启动链路用）：DisplayIcon（去引号与 ,0 序号后缀）
 /// 优先；其次 InstallLocation + 进程名候选（含 .exe 变体）。找不到返回 None。
 #[cfg(target_os = "windows")]
-pub fn installed_exe(product_tokens: &[String], process_names: &[String]) -> Option<std::path::PathBuf> {
+pub fn installed_exe(
+    product_tokens: &[String],
+    process_names: &[String],
+) -> Option<std::path::PathBuf> {
     let entry = uninstall_entry(product_tokens)?;
     let icon = entry.display_icon.trim().trim_matches('"');
     // DisplayIcon 形如 "C:\...\app.exe,0"——去掉 ",序号" 后缀
     let icon_path = icon.split(',').next().unwrap_or("").trim();
     if !icon_path.is_empty() {
         let p = std::path::PathBuf::from(icon_path);
-        if p.extension().map(|e| e.eq_ignore_ascii_case("exe")).unwrap_or(false) && p.is_file() {
+        if p.extension()
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false)
+            && p.is_file()
+        {
             return Some(p);
         }
     }
-    let loc = entry.install_location.trim().trim_matches('"').trim_end_matches('\\');
+    let loc = entry
+        .install_location
+        .trim()
+        .trim_matches('"')
+        .trim_end_matches('\\');
     if loc.is_empty() {
         return None;
     }

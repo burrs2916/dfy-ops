@@ -121,23 +121,47 @@ pub fn apply(text: &str, new_cfg: &NginxConfig) -> String {
         };
         let new_val: Option<String> = match name {
             "listen" => {
-                if !new_cfg.listen_port.is_empty() { Some(new_cfg.listen_port.clone()) } else { None }
+                if !new_cfg.listen_port.is_empty() {
+                    Some(new_cfg.listen_port.clone())
+                } else {
+                    None
+                }
             }
             "server_name" => {
-                if !new_cfg.server_name.is_empty() { Some(new_cfg.server_name.clone()) } else { None }
+                if !new_cfg.server_name.is_empty() {
+                    Some(new_cfg.server_name.clone())
+                } else {
+                    None
+                }
             }
             "root" => {
-                if !new_cfg.frontend_root.is_empty() { Some(new_cfg.frontend_root.clone()) } else { None }
+                if !new_cfg.frontend_root.is_empty() {
+                    Some(new_cfg.frontend_root.clone())
+                } else {
+                    None
+                }
             }
             "proxy_pass" => {
                 let v = build_proxy_pass(&new_cfg.backend_host, &new_cfg.backend_port);
-                if !v.is_empty() { Some(v) } else { None }
+                if !v.is_empty() {
+                    Some(v)
+                } else {
+                    None
+                }
             }
             "access_log" => {
-                if !new_cfg.access_log.is_empty() { Some(new_cfg.access_log.clone()) } else { None }
+                if !new_cfg.access_log.is_empty() {
+                    Some(new_cfg.access_log.clone())
+                } else {
+                    None
+                }
             }
             "error_log" => {
-                if !new_cfg.error_log.is_empty() { Some(new_cfg.error_log.clone()) } else { None }
+                if !new_cfg.error_log.is_empty() {
+                    Some(new_cfg.error_log.clone())
+                } else {
+                    None
+                }
             }
             _ => None,
         };
@@ -162,8 +186,54 @@ pub fn read(install_dir: &Path) -> Result<Option<NginxConfig>, String> {
     if !path.exists() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
     Ok(Some(parse(&text)))
+}
+
+/// 有效监听端口（单一事实源 = nginx.conf 的 listen）：conf 缺失/解析失败回退 80。
+/// 检测端口、健康探测、端口占用检查、访问地址全部经此取值——用户在配置中心
+/// 改过端口、或安装时因 80 被保留区间占用自动换过端口，全链路自动跟随。
+pub fn effective_port(install_dir: &Path) -> u16 {
+    read(install_dir)
+        .ok()
+        .flatten()
+        .and_then(|c| c.listen_port.trim().parse::<u16>().ok())
+        .unwrap_or(80)
+}
+
+/// 平台站点入口端口（nginx 的有效监听端口，从注册表定位 nginx 安装目录）。
+/// nginx 与 dfy-ui（静态站，页面由 nginx 直出）的检测/健康/占用检查统一用它——
+/// 80 被 Windows 保留区间占用自动换端口后，全链路无需各自特判。
+pub fn site_port() -> u16 {
+    let dir = crate::ops::registry::services()
+        .into_iter()
+        .find(|s| s.id == "nginx")
+        .map(|s| s.install_dir)
+        .unwrap_or_else(|| "C:/services/nginx".into());
+    effective_port(Path::new(&dir))
+}
+
+/// 安装期端口预检：在候选端口里找第一个能绑定的（bind 测试后立即释放）。
+/// 返回 (选定端口, 是否从 80 换出)。Windows 上 80 常落在 Hyper-V/WSL 的
+/// excluded port range（2026-12-09 生产实测 10013 拒绝），装前预检 + 自动换端口，
+/// 不再让 nginx 起不来拖死整条链路（gateway-console 的 nginx -t 校验连带失败）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn pick_listen_port() -> (u16, bool) {
+    const CANDIDATES: [u16; 6] = [80, 8080, 8081, 8088, 8888, 18080];
+    for (i, p) in CANDIDATES.iter().enumerate() {
+        if port_bindable(*p) {
+            return (*p, i > 0);
+        }
+    }
+    // 全候选被占（极端）：仍回 80——如实让启动失败带回原因，不静默乱选
+    (80, false)
+}
+
+/// 端口当前能否绑定（bind 即测即放；被保留区间/被占用/权限不足都会失败）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn port_bindable(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
 /// 原子写回 nginx.conf：临时文件 + rename。
@@ -178,7 +248,8 @@ pub fn write(install_dir: &Path, cfg: &NginxConfig) -> Result<PathBuf, String> {
             path.display()
         ));
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
     let new_text = sanitize_pid(&apply(&text, cfg), install_dir);
     let tmp = path.with_extension("conf.tmp");
     std::fs::write(&tmp, &new_text).map_err(|e| format!("写入临时文件失败：{e}"))?;
@@ -302,7 +373,10 @@ http {
         // 修改的指令原地替换
         assert!(out.contains("listen       8080;"), "缩进应保留: {out}");
         assert!(out.contains("server_name  dfy.example.com;"), "{out}");
-        assert!(out.contains("proxy_pass http://192.168.56.101:48085/admin-api/;"), "{out}");
+        assert!(
+            out.contains("proxy_pass http://192.168.56.101:48085/admin-api/;"),
+            "{out}"
+        );
         // 未改的指令保持原值
         assert!(out.contains("listen       8080;"));
         assert!(out.contains("root  C:/services/dfy-ui-admin-vue3-master;"));
@@ -344,7 +418,10 @@ http {
         assert_eq!(pid_lines.len(), 1, "pid 应恰好出现一次: {out}");
         // 唯一的 pid 行必须在 events { 之前（main 上下文）
         let pid_idx = out.lines().position(|l| l.starts_with("pid ")).unwrap();
-        let events_idx = out.lines().position(|l| l.trim_start().starts_with("events")).unwrap();
+        let events_idx = out
+            .lines()
+            .position(|l| l.trim_start().starts_with("events"))
+            .unwrap();
         assert!(pid_idx < events_idx, "pid 必须在 main 区: {out}");
         // 其余指令原样
         assert!(out.contains("worker_connections  1024;"));

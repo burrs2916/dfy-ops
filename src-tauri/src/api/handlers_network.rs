@@ -148,9 +148,9 @@ pub async fn discover(Json(req): Json<DiscoverReq>) -> Json<serde_json::Value> {
 
 /// "a.b.c.d/p" → (网络地址, 前缀)。校验信息面向用户，逐条说清怎么改。
 fn parse_cidr(s: &str) -> Result<(Ipv4Addr, u8), String> {
-    let (ip_part, prefix_part) = s
-        .split_once('/')
-        .ok_or_else(|| format!("网段「{s}」缺少前缀长度：请按 a.b.c.d/前缀 填写（如 192.168.56.0/24）"))?;
+    let (ip_part, prefix_part) = s.split_once('/').ok_or_else(|| {
+        format!("网段「{s}」缺少前缀长度：请按 a.b.c.d/前缀 填写（如 192.168.56.0/24）")
+    })?;
     let prefix: u8 = prefix_part
         .trim()
         .parse()
@@ -202,7 +202,14 @@ async fn scan_hosts(hosts: Vec<Ipv4Addr>) -> Vec<DiscoveredHost> {
                     return None;
                 }
                 let (service, detail) = identify(ip, port, service).await;
-                Some((ip, DiscoveredService { port, service, detail }))
+                Some((
+                    ip,
+                    DiscoveredService {
+                        port,
+                        service,
+                        detail,
+                    },
+                ))
             }));
         }
     }
@@ -237,7 +244,13 @@ async fn identify(ip: Ipv4Addr, port: u16, fallback: &str) -> (String, String) {
     let result = tokio::task::spawn_blocking(move || match kind.as_str() {
         "redis" => probe_redis(addr),
         "minio" => probe_minio(addr),
-        "vernemq" => probe_mqtt(addr, "", "").map(|(ok, d)| if ok { ("VerneMQ".into(), d) } else { ("MQTT?".into(), d) }),
+        "vernemq" => probe_mqtt(addr, "", "").map(|(ok, d)| {
+            if ok {
+                ("VerneMQ".into(), d)
+            } else {
+                ("MQTT?".into(), d)
+            }
+        }),
         _ => Ok(("open".into(), "端口开放".into())),
     })
     .await
@@ -270,7 +283,10 @@ fn probe_redis(addr: SocketAddr) -> Result<(String, String), String> {
 fn probe_minio(addr: SocketAddr) -> Result<(String, String), String> {
     let mut s = connect(addr)?;
     use std::io::{Read, Write};
-    let req = format!("GET / HTTP/1.0\r\nHost: {}\r\nUser-Agent: dfy-ops-discover\r\nConnection: close\r\n\r\n", addr);
+    let req = format!(
+        "GET / HTTP/1.0\r\nHost: {}\r\nUser-Agent: dfy-ops-discover\r\nConnection: close\r\n\r\n",
+        addr
+    );
     s.write_all(req.as_bytes())
         .map_err(|e| format!("发送 HTTP 请求失败：{e}"))?;
     let mut buf = Vec::new();
@@ -303,11 +319,16 @@ fn probe_mqtt(addr: SocketAddr, username: &str, password: &str) -> Result<(bool,
 
     let t_start = Instant::now();
     dl::entry(
-        dl::MQTT_SCOPE, "INFO", "connect", "enter",
+        dl::MQTT_SCOPE,
+        "INFO",
+        "connect",
+        "enter",
         &format!(
             "host={} port={} user={} pwd={}",
-            addr.ip(), addr.port(),
-            username, dl::secret_shape(Some(password))
+            addr.ip(),
+            addr.port(),
+            username,
+            dl::secret_shape(Some(password))
         ),
     );
 
@@ -317,7 +338,13 @@ fn probe_mqtt(addr: SocketAddr, username: &str, password: &str) -> Result<(bool,
         opts.set_credentials(username, password);
     }
 
-    dl::entry(dl::MQTT_SCOPE, "DEBUG", "connect", "client.new.start", "调用 rumqttc AsyncClient::new()");
+    dl::entry(
+        dl::MQTT_SCOPE,
+        "DEBUG",
+        "connect",
+        "client.new.start",
+        "调用 rumqttc AsyncClient::new()",
+    );
     let (client, mut eventloop) = AsyncClient::new(opts, 10);
     // rumqttc 0.25：连接超时挂在 NetworkOptions 上（默认 5s）。VerneMQ 的
     // auth_on_register webhook 默认 response_timeout 也是 5s——两者同时到点，
@@ -325,14 +352,23 @@ fn probe_mqtt(addr: SocketAddr, username: &str, password: &str) -> Result<(bool,
     // 提到 15s，给 webhook 超时→Broker 回拒绝码/断开留足时间。
     eventloop.network_options.set_connection_timeout(15);
     dl::entry(
-        dl::MQTT_SCOPE, "DEBUG", "connect", "client.new.ok",
-        &format!("AsyncClient::new() 返回，连接超时已设 15s，已过 {}ms", t_start.elapsed().as_millis()),
+        dl::MQTT_SCOPE,
+        "DEBUG",
+        "connect",
+        "client.new.ok",
+        &format!(
+            "AsyncClient::new() 返回，连接超时已设 15s，已过 {}ms",
+            t_start.elapsed().as_millis()
+        ),
     );
 
     // 自驱 poll 等首个事件：一次性 current-thread runtime，总上限 20s
     // （> 连接超时 15s > webhook response_timeout 5s，层级清晰互不抢跑）
     dl::entry(
-        dl::MQTT_SCOPE, "INFO", "connect", "recv.start",
+        dl::MQTT_SCOPE,
+        "INFO",
+        "connect",
+        "recv.start",
         "等首个 MQTT 事件（CONNACK/错误），连接超时 15s、总上限 20s",
     );
     enum FirstEvent {
@@ -350,7 +386,10 @@ fn probe_mqtt(addr: SocketAddr, username: &str, password: &str) -> Result<(bool,
             match tokio::time::timeout_at(deadline, eventloop.poll()).await {
                 Ok(Ok(Event::Incoming(Packet::ConnAck(c)))) => {
                     dl::entry(
-                        dl::MQTT_SCOPE, "INFO", "connect", "recv.connack",
+                        dl::MQTT_SCOPE,
+                        "INFO",
+                        "connect",
+                        "recv.connack",
                         &format!("收到 CONNACK，elapsed {}ms", t_start.elapsed().as_millis()),
                     );
                     return FirstEvent::ConnAck(Box::new(c));
@@ -358,15 +397,27 @@ fn probe_mqtt(addr: SocketAddr, username: &str, password: &str) -> Result<(bool,
                 Ok(Ok(_)) => continue, // Outgoing 回显或其他包，继续等
                 Ok(Err(e)) => {
                     dl::entry(
-                        dl::MQTT_SCOPE, "ERROR", "connect", "recv.connerror",
-                        &format!("rumqttc ConnectionError：{e}（elapsed {}ms）", t_start.elapsed().as_millis()),
+                        dl::MQTT_SCOPE,
+                        "ERROR",
+                        "connect",
+                        "recv.connerror",
+                        &format!(
+                            "rumqttc ConnectionError：{e}（elapsed {}ms）",
+                            t_start.elapsed().as_millis()
+                        ),
                     );
                     return FirstEvent::ConnErr(e);
                 }
                 Err(_) => {
                     dl::entry(
-                        dl::MQTT_SCOPE, "ERROR", "connect", "recv.timeout",
-                        &format!("20s 内未收到任何 MQTT 反馈（elapsed {}ms）", t_start.elapsed().as_millis()),
+                        dl::MQTT_SCOPE,
+                        "ERROR",
+                        "connect",
+                        "recv.timeout",
+                        &format!(
+                            "20s 内未收到任何 MQTT 反馈（elapsed {}ms）",
+                            t_start.elapsed().as_millis()
+                        ),
                     );
                     return FirstEvent::Timeout;
                 }
@@ -381,7 +432,10 @@ fn probe_mqtt(addr: SocketAddr, username: &str, password: &str) -> Result<(bool,
         FirstEvent::Timeout => {
             // TCP 已在 run_remote_test 探通；20s 零反馈 = Broker 挂着 webhook 等后端
             dl::entry(
-                dl::MQTT_SCOPE, "WARN", "run", "mqtt.webhook.silent",
+                dl::MQTT_SCOPE,
+                "WARN",
+                "run",
+                "mqtt.webhook.silent",
                 "端口通但 20s 零 MQTT 反馈 → 判定认证 WebHook 未联通",
             );
             return Ok((false, "端口是通的，但认证 WebHook 没有联通：Broker 一直未回应 MQTT 握手（等待 auth_on_register 后端回复超时）。请启动后端认证应用、确认 VerneMQ 虚拟机可访问 192.168.56.1 的后端端口，或暂时关闭 WebHook 认证".into()));
@@ -389,7 +443,10 @@ fn probe_mqtt(addr: SocketAddr, username: &str, password: &str) -> Result<(bool,
         FirstEvent::ConnErr(e) => {
             // 15s 连接超时 / Broker 主动断开：webhook 超时后 Broker fail closed 的典型表现
             dl::entry(
-                dl::MQTT_SCOPE, "WARN", "run", "mqtt.webhook.connerr",
+                dl::MQTT_SCOPE,
+                "WARN",
+                "run",
+                "mqtt.webhook.connerr",
                 "端口通但 MQTT 连接被断开/超时 → 判定认证 WebHook 未联通（或 Broker 拒绝）",
             );
             return Ok((false, format!("端口是通的，但认证 WebHook 没有联通：MQTT 连接未能完成握手（{e}）。最常见原因：auth_on_register 指向的后端服务未启动或不可达——请启动后端应用，或暂时关闭 VerneMQ 的 WebHook 认证")));
@@ -407,9 +464,15 @@ fn probe_mqtt(addr: SocketAddr, username: &str, password: &str) -> Result<(bool,
         ConnectReturnCode::NotAuthorized => "NotAuthorized",
     };
     dl::entry(
-        dl::MQTT_SCOPE, "INFO", "connect", "connack",
-        &format!("rc=0x{rc_byte:02x} ({rc_name}) session_present={} elapsed={}ms",
-            connack.session_present, t_start.elapsed().as_millis()),
+        dl::MQTT_SCOPE,
+        "INFO",
+        "connect",
+        "connack",
+        &format!(
+            "rc=0x{rc_byte:02x} ({rc_name}) session_present={} elapsed={}ms",
+            connack.session_present,
+            t_start.elapsed().as_millis()
+        ),
     );
 
     match rc {
@@ -433,8 +496,8 @@ fn probe_mqtt(addr: SocketAddr, username: &str, password: &str) -> Result<(bool,
 }
 
 fn connect(addr: SocketAddr) -> Result<TcpStream, String> {
-    let s = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-        .map_err(|e| format!("连接失败：{e}"))?;
+    let s =
+        TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("连接失败：{e}"))?;
     s.set_read_timeout(Some(CONNECT_TIMEOUT)).ok();
     s.set_write_timeout(Some(CONNECT_TIMEOUT)).ok();
     Ok(s)
@@ -491,7 +554,9 @@ pub async fn save_scan_config(
         std::fs::write(scan_config_path(&state.config_dir), b).map_err(|e| e.to_string())
     }) {
         Ok(()) => Json(serde_json::json!({ "ok": true })),
-        Err(e) => Json(serde_json::json!({ "ok": false, "error": format!("写入网段配置失败：{e}") })),
+        Err(e) => {
+            Json(serde_json::json!({ "ok": false, "error": format!("写入网段配置失败：{e}") }))
+        }
     }
 }
 
@@ -525,8 +590,7 @@ pub fn service_remote(state: &AppState, service_id: &str) -> Option<(String, u16
             }
         }
     }
-    crate::ops::remote_endpoints::load(&state.config_dir, service_id)
-        .map(|e| (e.host, e.port))
+    crate::ops::remote_endpoints::load(&state.config_dir, service_id).map(|e| (e.host, e.port))
 }
 
 /// 查询服务当前远程端点（未配置返回 null，前端据此显示「未配置」引导）。
@@ -538,7 +602,9 @@ pub async fn get_remote(
 ) -> Json<serde_json::Value> {
     if service_id == "redis" {
         if !crate::ops::redis_credential::is_configured(&state.config_dir) {
-            return Json(serde_json::json!({ "host": null, "port": null, "username": "", "password": "" }));
+            return Json(
+                serde_json::json!({ "host": null, "port": null, "username": "", "password": "" }),
+            );
         }
         let cred = crate::ops::redis_credential::load(&state.config_dir);
         return Json(serde_json::json!({
@@ -573,7 +639,9 @@ pub async fn get_remote(
             "username": e.username,
             "password": e.password,
         })),
-        None => Json(serde_json::json!({ "host": null, "port": null, "username": "", "password": "" })),
+        None => {
+            Json(serde_json::json!({ "host": null, "port": null, "username": "", "password": "" }))
+        }
     }
 }
 
@@ -615,16 +683,27 @@ pub async fn save_remote(
         let prev = crate::ops::remote_endpoints::load(&state.config_dir, &service_id);
         let username = match req.username {
             Some(u) => u.trim().to_string(),
-            None => prev.as_ref().map(|e| e.username.clone()).unwrap_or_default(),
+            None => prev
+                .as_ref()
+                .map(|e| e.username.clone())
+                .unwrap_or_default(),
         };
         let password = match req.password {
             Some(p) => p.trim().to_string(),
-            None => prev.as_ref().map(|e| e.password.clone()).unwrap_or_default(),
+            None => prev
+                .as_ref()
+                .map(|e| e.password.clone())
+                .unwrap_or_default(),
         };
         crate::ops::remote_endpoints::save(
             &state.config_dir,
             &service_id,
-            &crate::ops::remote_endpoints::RemoteEndpoint { host, port: req.port, username, password },
+            &crate::ops::remote_endpoints::RemoteEndpoint {
+                host,
+                port: req.port,
+                username,
+                password,
+            },
         )
     };
     match result {
@@ -669,12 +748,20 @@ pub async fn remote_test(
         }));
     }
     let res = tokio::task::spawn_blocking(move || {
-        run_remote_test(&service_id, &host, req.port, req.username.trim(), req.password.trim())
+        run_remote_test(
+            &service_id,
+            &host,
+            req.port,
+            req.username.trim(),
+            req.password.trim(),
+        )
     })
     .await
     .unwrap_or_else(|_| Err("测试任务执行失败".into()));
     match res {
-        Ok((warn, detail)) => Json(serde_json::json!({ "ok": true, "warn": warn, "detail": detail })),
+        Ok((warn, detail)) => {
+            Json(serde_json::json!({ "ok": true, "warn": warn, "detail": detail }))
+        }
         Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
     }
 }
@@ -690,9 +777,15 @@ fn run_remote_test(
     use crate::debug_log as dl;
     let run_started = Instant::now();
     dl::entry(
-        dl::MQTT_SCOPE, "INFO", "run", "enter",
-        &format!("service={service_id} host={host}:{port} user={} pwd={}",
-            username, dl::secret_shape(Some(password))),
+        dl::MQTT_SCOPE,
+        "INFO",
+        "run",
+        "enter",
+        &format!(
+            "service={service_id} host={host}:{port} user={} pwd={}",
+            username,
+            dl::secret_shape(Some(password))
+        ),
     );
 
     let (warn, detail) = match service_id {
@@ -712,10 +805,22 @@ fn run_remote_test(
             (false, "PING 已确认，认证通过".to_string())
         }
         "vernemq" => {
-            dl::entry(dl::MQTT_SCOPE, "INFO", "run", "dns.resolve.start", &format!("host={host} port={port}"));
+            dl::entry(
+                dl::MQTT_SCOPE,
+                "INFO",
+                "run",
+                "dns.resolve.start",
+                &format!("host={host} port={port}"),
+            );
             let addr = match resolve_one(host, port) {
                 Ok(a) => {
-                    dl::entry(dl::MQTT_SCOPE, "INFO", "run", "dns.resolve.ok", &format!("resolved={a}"));
+                    dl::entry(
+                        dl::MQTT_SCOPE,
+                        "INFO",
+                        "run",
+                        "dns.resolve.ok",
+                        &format!("resolved={a}"),
+                    );
                     a
                 }
                 Err(e) => {
@@ -724,16 +829,31 @@ fn run_remote_test(
                 }
             };
             // 额外：先做一次 TCP 连通性探测，把网络层和应用层错误区分开
-            dl::entry(dl::MQTT_SCOPE, "INFO", "run", "tcp.probe.start", &format!("addr={addr}"));
+            dl::entry(
+                dl::MQTT_SCOPE,
+                "INFO",
+                "run",
+                "tcp.probe.start",
+                &format!("addr={addr}"),
+            );
             match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
                 Ok(_stream) => {
-                    dl::entry(dl::MQTT_SCOPE, "INFO", "run", "tcp.probe.ok", "TCP 三次握手成功");
+                    dl::entry(
+                        dl::MQTT_SCOPE,
+                        "INFO",
+                        "run",
+                        "tcp.probe.ok",
+                        "TCP 三次握手成功",
+                    );
                     // 立即 drop，让 rumqttc 自己建连接（我们不复用这个 stream）
                 }
                 Err(e) => {
                     let kind = e.kind();
                     dl::entry(
-                        dl::MQTT_SCOPE, "ERROR", "run", "tcp.probe.fail",
+                        dl::MQTT_SCOPE,
+                        "ERROR",
+                        "run",
+                        "tcp.probe.fail",
                         &format!("TCP 连接失败 kind={kind:?} err={e}"),
                     );
                     // TCP 都连不上就不用试 MQTT 了
@@ -746,8 +866,17 @@ fn run_remote_test(
             } else {
                 username
             };
-            dl::entry(dl::MQTT_SCOPE, "INFO", "run", "mqtt.probe.start",
-                &format!("addr={addr} user={} pwd={}", u, dl::secret_shape(Some(password))));
+            dl::entry(
+                dl::MQTT_SCOPE,
+                "INFO",
+                "run",
+                "mqtt.probe.start",
+                &format!(
+                    "addr={addr} user={} pwd={}",
+                    u,
+                    dl::secret_shape(Some(password))
+                ),
+            );
             match probe_mqtt(addr, u, password) {
                 Ok((true, d)) => {
                     dl::entry(dl::MQTT_SCOPE, "INFO", "run", "mqtt.probe.success", &d);
@@ -759,10 +888,7 @@ fn run_remote_test(
                 }
                 Err(e) => {
                     dl::entry(dl::MQTT_SCOPE, "ERROR", "run", "mqtt.probe.error", &e);
-                    (
-                        true,
-                        format!("端口连通，但未拿到 MQTT 握手反馈——{e}"),
-                    )
+                    (true, format!("端口连通，但未拿到 MQTT 握手反馈——{e}"))
                 }
             }
         }
@@ -787,10 +913,19 @@ fn run_remote_test(
         other => return Err(format!("服务「{other}」不支持远程端点测试")),
     };
     dl::entry(
-        dl::MQTT_SCOPE, "INFO", "run", "done",
-        &format!("warn={warn} detail={detail} elapsed={}ms", run_started.elapsed().as_millis()),
+        dl::MQTT_SCOPE,
+        "INFO",
+        "run",
+        "done",
+        &format!(
+            "warn={warn} detail={detail} elapsed={}ms",
+            run_started.elapsed().as_millis()
+        ),
     );
-    Ok((warn, format!("{detail}，耗时 {} ms", run_started.elapsed().as_millis())))
+    Ok((
+        warn,
+        format!("{detail}，耗时 {} ms", run_started.elapsed().as_millis()),
+    ))
 }
 
 /// DNS 解析取第一个地址；解析失败给出面向用户的指引。
@@ -814,9 +949,13 @@ fn tcp_probe(host: &str, port: u16) -> Result<TcpStream, String> {
         Err(e) => {
             let lower = e.to_string().to_ascii_lowercase();
             if lower.contains("refused") {
-                Err(format!("连接被拒绝：{host}:{port} 没有服务在监听——请确认服务已启动、端口填写正确"))
+                Err(format!(
+                    "连接被拒绝：{host}:{port} 没有服务在监听——请确认服务已启动、端口填写正确"
+                ))
             } else if lower.contains("timed out") || lower.contains("timeout") {
-                Err(format!("连接超时：{host} 不可达——请检查主机 IP 与网络连通性（防火墙/网段）"))
+                Err(format!(
+                    "连接超时：{host} 不可达——请检查主机 IP 与网络连通性（防火墙/网段）"
+                ))
             } else {
                 Err(format!("连接失败：{e}"))
             }
@@ -858,7 +997,10 @@ mod tests {
 
     #[test]
     fn cidr_parse_and_hosts() {
-        assert_eq!(parse_cidr("192.168.56.0/24").unwrap().0.to_string(), "192.168.56.0");
+        assert_eq!(
+            parse_cidr("192.168.56.0/24").unwrap().0.to_string(),
+            "192.168.56.0"
+        );
         assert_eq!(parse_cidr("192.168.56.0/24").unwrap().1, 24);
         assert!(parse_cidr("192.168.56.0").is_err());
         assert!(parse_cidr("192.168.56.0/abc").is_err());

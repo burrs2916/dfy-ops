@@ -12,19 +12,25 @@ import {
   Stack,
   Switch,
   Tab,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
   Tabs,
   Typography,
 } from "@mui/material";
-import { Check, ContentCopy, Pause, PlayArrow, Refresh } from "@mui/icons-material";
+import { ContentCopy, Pause, PlayArrow, Refresh } from "@mui/icons-material";
 import { useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import { LOG_BG, ColoredLogLine } from "../components/LogTerminal";
 import { MONO_STACK } from "../theme";
 import { ensureRepairWatch, useAppSettingsStore, useOpsStore } from "../store";
-import type { EnvRepairJob } from "../types";
-import { REPAIR_STAGE_LABEL, STATUS_HEX, TARGET_LABEL, ackId, loadAck, saveAck } from "./envcheck/shared";
+import type { EnvCheckItem, EnvRepairJob } from "../types";
+import { REPAIR_STAGE_LABEL, STATUS_HEX, STATUS_LABEL, TARGET_LABEL } from "./envcheck/shared";
 import Stat from "./envcheck/Stat";
-import ServiceEnvSection from "./envcheck/ServiceEnvSection";
+import StatusDot from "./envcheck/StatusDot";
 import RepairCenter from "./envcheck/RepairCenter";
 
 /** 修复/安装任务日志面板：深底 mono 逐条展示，关键字着色
@@ -123,10 +129,7 @@ export default function EnvCheck() {
     searchParams.get("tab") === "repair" ? "repair" : "check",
   );
   const [refreshing, setRefreshing] = useState(false);
-  const [copiedAll, setCopiedAll] = useState(false);
-  const [acked, setAcked] = useState<Set<string>>(() => loadAck());
   const [onlyProblems, setOnlyProblems] = useState(false);
-  const [hideAcked, setHideAcked] = useState(false);
   // 轮询开关默认关闭：默认策略「启动检测一次 + 按需手动复检」，与总览一致
   const [live, setLive] = useState(false);
   // 「去修复」跳入时的目标服务：滚动定位 + 短暂高亮，让用户不用在长页里翻找
@@ -201,16 +204,6 @@ export default function EnvCheck() {
     setRefreshing(false);
   }, [refreshEnvAll]);
 
-  const toggleAck = useCallback((id: string) => {
-    setAcked((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      saveAck(next);
-      return next;
-    });
-  }, []);
-
   // 卸载时停止修复轮询
   useEffect(() => {
     return () => {
@@ -245,27 +238,7 @@ export default function EnvCheck() {
     }, 2000);
   }, []);
 
-  /** 检测表里的「一键修复」（java）：分级响应——无需修复/配置指引/自动安装。 */
-  const startRepair = useCallback(
-    async (serviceId: string, checkId: string) => {
-      setRepairError(null);
-      setRepairNotice(null);
-      try {
-        const res = await api.startEnvRepair(serviceId, checkId);
-        if (!res.ok) {
-          setRepairError(res.error || "修复启动失败");
-          return;
-        }
-        setRepairNotice(res.message || null);
-        if (res.action === "install") pollRepair();
-      } catch (e) {
-        setRepairError(e instanceof Error ? e.message : String(e));
-      }
-    },
-    [pollRepair]
-  );
-
-  /** 修复中心的「一键修复」：资源包优先 → java 在线兜底 → 无包提示。
+  /** 修复中心的「一键修复」：资源包优先 → 无包提示。
    *  dfy-backend 走安装前配置确认弹窗，确认后带 externalConfig 落盘。 */
   const startGenericRepair = useCallback(
     async (target: string, externalConfig?: Record<string, string>) => {
@@ -306,43 +279,34 @@ export default function EnvCheck() {
     [pollRepair]
   );
 
-  // 待处理项 = 未通过且未被「已知悉」的项目；此为运维真正要跟进的清单。
+  // 统计口径：失败/警告 = 问题；「等待上游」是时序说明（依赖没起来），不算问题
   const pending = useMemo(
-    () =>
-      reports.flatMap((r) =>
-        r.items.filter(
-          (it) => it.status !== "pass" && !acked.has(ackId(r.id, it.id))
-        )
-      ),
-    [reports, acked]
-  );
-  // 修复中心的行数据（带服务名）
-  const pendingEntries = useMemo(
-    () =>
-      reports.flatMap((r) =>
-        r.items
-          .filter((it) => it.status !== "pass" && !acked.has(ackId(r.id, it.id)))
-          .map((item) => ({ reportId: r.id, reportName: r.name, item }))
-      ),
-    [reports, acked]
+    () => reports.flatMap((r) => r.items.filter((it) => it.status === "fail" || it.status === "warn")),
+    [reports]
   );
   const fail = pending.filter((it) => it.status === "fail").length;
   const warn = pending.filter((it) => it.status === "warn").length;
+  const waiting = useMemo(
+    () => reports.flatMap((r) => r.items).filter((it) => it.status === "waiting").length,
+    [reports]
+  );
   const allItems = reports.flatMap((r) => r.items);
   const totalCount = allItems.length;
   const passCount = allItems.filter((it) => it.status === "pass").length;
-  const ackedCount = reports
-    .flatMap((r) => r.items.map((it) => ({ r, it })))
-    .filter(({ r, it }) => it.status !== "pass" && acked.has(ackId(r.id, it.id))).length;
 
-  // 聚合所有待处理缺失项的 Windows 修复命令，供用户在修复中心一次性复制执行。
-  const allFixes = pending
-    .filter((it) => it.fixHint)
-    .map((it) => {
-      const r = reports.find((rr) => rr.items.includes(it))!;
-      return `# [${r.name}] ${it.name}\n${it.fixHint}`;
-    })
-    .join("\n\n");
+  // 表格行：每服务的每个检查项一行；「仅看问题项」只留失败/警告
+  const tableRows = useMemo(() => {
+    const rows: { reportId: string; reportName: string; item: EnvCheckItem; firstOfService: boolean }[] = [];
+    for (const r of reports) {
+      let first = true;
+      for (const item of r.items) {
+        if (onlyProblems && item.status !== "fail" && item.status !== "warn") continue;
+        rows.push({ reportId: r.id, reportName: r.name, item, firstOfService: first });
+        first = false;
+      }
+    }
+    return rows;
+  }, [reports, onlyProblems]);
 
   return (
     <Stack spacing={2}>
@@ -439,26 +403,8 @@ export default function EnvCheck() {
       {tab === "check" && (
         <>
           {!loading && reports.length > 0 && (fail > 0 || warn > 0) && (
-            <Alert
-              severity={fail > 0 ? "error" : "warning"}
-              action={
-                <Button
-                  color="inherit"
-                  size="small"
-                  disabled={!allFixes}
-                  startIcon={copiedAll ? <Check /> : <ContentCopy />}
-                  onClick={() => {
-                    navigator.clipboard?.writeText(allFixes);
-                    setCopiedAll(true);
-                    setTimeout(() => setCopiedAll(false), 1500);
-                  }}
-                >
-                  {copiedAll ? "已复制" : "复制全部修复命令"}
-                </Button>
-              }
-            >
-              待处理环境缺失 <b>{fail + warn}</b> 项（致命 {fail} / 警告 {warn}）。
-              可到「修复中心」一键修复或生成 AI 方案。
+            <Alert severity={fail > 0 ? "error" : "warning"}>
+              检测到问题 <b>{fail + warn}</b> 项（缺失 {fail} / 警告 {warn}），详见下表「结果」列。
             </Alert>
           )}
 
@@ -475,52 +421,92 @@ export default function EnvCheck() {
                   <Divider orientation="vertical" flexItem sx={{ mx: 0.5 }} />
                   <Stat value={fail} label="缺失（阻断）" color={STATUS_HEX.fail} />
                   <Divider orientation="vertical" flexItem sx={{ mx: 0.5 }} />
-                  <Stat value={ackedCount} label="已知悉" />
+                  <Stat value={waiting} label="等待上游" color={STATUS_HEX.waiting} />
                   <Box sx={{ flexGrow: 1 }} />
-                  {/* 两个过滤开关成组：同进同退，窄宽度下不会一个在行内一个掉行 */}
-                  <Stack direction="row" spacing={1.5} alignItems="center" sx={{ flexShrink: 0 }}>
-                    <FormControlLabel
-                      control={
-                        <Switch size="small" checked={onlyProblems} onChange={(e) => setOnlyProblems(e.target.checked)} />
-                      }
-                      label="仅看问题项"
-                    />
-                    <FormControlLabel
-                      control={
-                        <Switch size="small" checked={hideAcked} onChange={(e) => setHideAcked(e.target.checked)} />
-                      }
-                      label="隐藏已知悉"
-                    />
-                  </Stack>
+                  <FormControlLabel
+                    control={
+                      <Switch size="small" checked={onlyProblems} onChange={(e) => setOnlyProblems(e.target.checked)} />
+                    }
+                    label="仅看问题项"
+                    sx={{ flexShrink: 0 }}
+                  />
                 </Stack>
               </Paper>
 
-              {/* 每个服务一个分区（全宽表格） */}
-              <Stack spacing={2}>
-                {reports.map((r) => (
-                  <Box
-                    key={r.id}
-                    id={`env-report-${r.id}`}
-                    sx={{
-                      borderRadius: 2,
-                      transition: "box-shadow 0.4s, outline-color 0.4s",
-                      outline: highlightId === r.id ? 2 : 0,
-                      outlineColor: "primary.main",
-                      outlineOffset: 2,
-                    }}
-                  >
-                    <ServiceEnvSection
-                      report={r}
-                      acked={acked}
-                      onToggleAck={toggleAck}
-                      onlyProblems={onlyProblems}
-                      hideAcked={hideAcked}
-                      onRepair={startRepair}
-                      repairDisabled={!!repairJob?.running}
-                    />
-                  </Box>
-                ))}
-              </Stack>
+              {/* 检测结果总表：只展示结果与问题说明，不带修复建议 */}
+              <Paper variant="outlined" sx={{ overflow: "hidden" }}>
+                <TableContainer>
+                  <Table size="small" sx={{ tableLayout: "fixed" }}>
+                    <TableHead>
+                      <TableRow sx={{ bgcolor: "rgba(0,0,0,0.03)" }}>
+                        <TableCell sx={{ width: 150 }}>服务</TableCell>
+                        <TableCell sx={{ width: 230 }}>检查项</TableCell>
+                        <TableCell sx={{ width: 110 }}>结果</TableCell>
+                        <TableCell>说明</TableCell>
+                      </TableRow>
+                    </TableHead>
+                    <TableBody>
+                      {tableRows.length === 0 ? (
+                        <TableRow>
+                          <TableCell colSpan={4} align="center">
+                            <Typography variant="caption" color="text.secondary">
+                              {onlyProblems ? "没有问题项——全部检查通过" : "暂无检测结果"}
+                            </Typography>
+                          </TableCell>
+                        </TableRow>
+                      ) : (
+                        tableRows.map(({ reportId, reportName, item, firstOfService }) => (
+                          <TableRow
+                            key={`${reportId}::${item.id}`}
+                            id={firstOfService ? `env-report-${reportId}` : undefined}
+                            sx={{
+                              "& td": { verticalAlign: "top", py: 1 },
+                              outline:
+                                highlightId === reportId ? "2px solid" : "none",
+                              outlineColor: "primary.main",
+                              outlineOffset: -2,
+                            }}
+                          >
+                            <TableCell>
+                              {firstOfService && (
+                                <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                                  {reportName}
+                                </Typography>
+                              )}
+                            </TableCell>
+                            <TableCell>
+                              <Typography variant="body2">{item.name}</Typography>
+                            </TableCell>
+                            <TableCell>
+                              <Stack direction="row" spacing={0.75} alignItems="center">
+                                <StatusDot status={item.status} />
+                                <Typography
+                                  variant="caption"
+                                  sx={{ color: STATUS_HEX[item.status], fontWeight: 700 }}
+                                >
+                                  {STATUS_LABEL[item.status]}
+                                </Typography>
+                              </Stack>
+                            </TableCell>
+                            <TableCell>
+                              <Typography
+                                variant="body2"
+                                sx={{
+                                  fontFamily: MONO_STACK,
+                                  wordBreak: "break-all",
+                                  color: "text.secondary",
+                                }}
+                              >
+                                {item.actual}
+                              </Typography>
+                            </TableCell>
+                          </TableRow>
+                        ))
+                      )}
+                    </TableBody>
+                  </Table>
+                </TableContainer>
+              </Paper>
             </>
           )}
         </>
@@ -530,7 +516,6 @@ export default function EnvCheck() {
           资源扫描 / 安装痕迹等本地状态，返回时零重探 */}
       <Box sx={{ display: tab === "repair" ? "block" : "none" }}>
         <RepairCenter
-          pending={pendingEntries}
           repairDisabled={!!repairJob?.running}
           repairRunning={!!repairJob?.running}
           activeTarget={repairJob?.target ?? null}

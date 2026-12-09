@@ -15,8 +15,18 @@ use serde::Serialize;
 
 /// 资源目录可修复的目标软件（与环境检查项 id 对应，见 repair_target）。
 pub const TARGETS: [&str; 12] = [
-    "java", "mysql", "redis", "vernemq", "minio", "greptime", "nginx", "dfy-backend", "dfy-ui",
-    "edge-conductor", "gateway-console", "dfy-spatial",
+    "java",
+    "mysql",
+    "redis",
+    "vernemq",
+    "minio",
+    "greptime",
+    "nginx",
+    "dfy-backend",
+    "dfy-ui",
+    "edge-conductor",
+    "gateway-console",
+    "dfy-spatial",
 ];
 
 /// 资源目录里的一个文件（识别不出的也列出，target=None 交 AI 判断）。
@@ -192,13 +202,20 @@ fn visit_dir(
             );
             continue;
         }
-        let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
         let n = name.to_lowercase();
         let file_target = match match_target(&n) {
             Some(t) if is_pkg_ext(&n) => Some(t),
             _ => {
                 // 文件名认不出：仅当扩展名是安装包且所在目录名命中目标时兜底
-                if is_pkg_ext(&n) { dir_target } else { None }
+                if is_pkg_ext(&n) {
+                    dir_target
+                } else {
+                    None
+                }
             }
         };
         let Some(target) = file_target else { continue };
@@ -243,7 +260,15 @@ pub fn scan(dir: &str) -> ResourceScan {
     }
     let mut files = Vec::new();
     let mut misplaced = Vec::new();
-    visit_dir(root, 0, None, None, root.file_name().and_then(|s| s.to_str()), &mut files, &mut misplaced);
+    visit_dir(
+        root,
+        0,
+        None,
+        None,
+        root.file_name().and_then(|s| s.to_str()),
+        &mut files,
+        &mut misplaced,
+    );
     files.sort_by(|a, b| a.target.cmp(&b.target).then(a.file_name.cmp(&b.file_name)));
     ResourceScan {
         dir: dir.to_string(),
@@ -282,7 +307,9 @@ fn find_pkg(dir: &str, target: &str, ext: &str) -> Option<ResourceFile> {
     scan(dir)
         .files
         .into_iter()
-        .filter(|f| f.target.as_deref() == Some(target) && f.file_name.to_lowercase().ends_with(ext))
+        .filter(|f| {
+            f.target.as_deref() == Some(target) && f.file_name.to_lowercase().ends_with(ext)
+        })
         .max_by_key(|f| (f.in_convention_dir, f.size_bytes))
 }
 
@@ -403,15 +430,24 @@ mod tests {
     /// 文件名识别：主流命名全覆盖；非安装包扩展不认；vernemq 优先于其他匹配。
     #[test]
     fn classify_covers_common_package_names() {
-        assert_eq!(classify("mysql-installer-community-8.0.42.0.msi"), Some("mysql"));
+        assert_eq!(
+            classify("mysql-installer-community-8.0.42.0.msi"),
+            Some("mysql")
+        );
         assert_eq!(classify("MySQL-8.0.42-winx64.zip"), Some("mysql"));
         assert_eq!(classify("Redis-x64-3.2.100.msi"), Some("redis"));
         assert_eq!(classify("memurai-devel-9.0.0.msi"), Some("redis"));
         assert_eq!(classify("vernemq-2.1.0.msi"), Some("vernemq"));
         assert_eq!(classify("minio.exe"), Some("minio"));
-        assert_eq!(classify("OpenJDK17U-jre_x64_windows_hotspot_17.0.15_6.msi"), Some("java"));
+        assert_eq!(
+            classify("OpenJDK17U-jre_x64_windows_hotspot_17.0.15_6.msi"),
+            Some("java")
+        );
         assert_eq!(classify("greptime-windows-amd64.zip"), Some("greptime"));
-        assert_eq!(classify("gateway-console-20261110.zip"), Some("gateway-console"));
+        assert_eq!(
+            classify("gateway-console-20261110.zip"),
+            Some("gateway-console")
+        );
         assert_eq!(classify("jdk-17_windows-x64_binaries.msi"), Some("java"));
         // 空间数据桌面应用：NSIS 中文产品名与源码命名两种 CI 产物名都认
         assert_eq!(
@@ -489,19 +525,36 @@ mod tests {
 
         let scan = scan(base.to_str().unwrap());
         let f = |n: &str| scan.files.iter().find(|f| f.file_name == n).unwrap();
-        assert_eq!(f("mysql-8.0.46-winx64.zip").target.as_deref(), Some("mysql"));
-        assert!(f("mysql-8.0.46-winx64.zip").in_convention_dir, "约定目录内应标记");
         assert_eq!(
-            f("OpenJDK17U-jdk_x64_windows_hotspot_17.0.20.1_1.zip").target.as_deref(),
+            f("mysql-8.0.46-winx64.zip").target.as_deref(),
+            Some("mysql")
+        );
+        assert!(
+            f("mysql-8.0.46-winx64.zip").in_convention_dir,
+            "约定目录内应标记"
+        );
+        assert_eq!(
+            f("OpenJDK17U-jdk_x64_windows_hotspot_17.0.20.1_1.zip")
+                .target
+                .as_deref(),
             Some("java")
         );
         assert!(f("OpenJDK17U-jdk_x64_windows_hotspot_17.0.20.1_1.zip").in_convention_dir);
-        assert!(!f("mysql-9.9.0-winx64.zip").in_convention_dir, "根散包不在约定目录");
+        assert!(
+            !f("mysql-9.9.0-winx64.zip").in_convention_dir,
+            "根散包不在约定目录"
+        );
 
         let zip = find_zip(base.to_str().unwrap(), "mysql").unwrap();
-        assert_eq!(zip.file_name, "mysql-8.0.46-winx64.zip", "约定目录内优先，即使根散包更大");
+        assert_eq!(
+            zip.file_name, "mysql-8.0.46-winx64.zip",
+            "约定目录内优先，即使根散包更大"
+        );
         let jdk = find_zip(base.to_str().unwrap(), "java").unwrap();
-        assert!(jdk.file_name.starts_with("OpenJDK17U"), "java 的 zip 应命中 JDK/ 约定目录内的包");
+        assert!(
+            jdk.file_name.starts_with("OpenJDK17U"),
+            "java 的 zip 应命中 JDK/ 约定目录内的包"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -516,19 +569,39 @@ mod tests {
         let misc = base.join("软件包");
         std::fs::create_dir_all(&mysql_dir).unwrap();
         std::fs::create_dir_all(&misc).unwrap();
-        std::fs::write(mysql_dir.join("OpenJDK17U-jdk_x64_windows_hotspot_17.0.20.1_1.zip"), b"x").unwrap();
+        std::fs::write(
+            mysql_dir.join("OpenJDK17U-jdk_x64_windows_hotspot_17.0.20.1_1.zip"),
+            b"x",
+        )
+        .unwrap();
         std::fs::write(misc.join("mysql-8.0.42-winx64.zip"), b"x").unwrap();
 
         let scan = scan(base.to_str().unwrap());
-        let jdk = scan.files.iter().find(|f| f.file_name.starts_with("OpenJDK17U")).unwrap();
-        assert_eq!(jdk.target.as_deref(), Some("java"), "归属按文件名，不丢资源");
+        let jdk = scan
+            .files
+            .iter()
+            .find(|f| f.file_name.starts_with("OpenJDK17U"))
+            .unwrap();
+        assert_eq!(
+            jdk.target.as_deref(),
+            Some("java"),
+            "归属按文件名，不丢资源"
+        );
         assert!(!jdk.in_convention_dir);
-        assert_eq!(scan.misplaced.len(), 1, "MySQL 约定目录里的 JDK 包应提示整理: {scan:?}");
+        assert_eq!(
+            scan.misplaced.len(),
+            1,
+            "MySQL 约定目录里的 JDK 包应提示整理: {scan:?}"
+        );
         assert_eq!(scan.misplaced[0].dir_target, "mysql");
         assert_eq!(scan.misplaced[0].file_target, "java");
         assert_eq!(scan.misplaced[0].found_in, "MySQL");
         // `软件包/` 不是约定目录：包正常识别（目录名兜底不命中，但文件名命中 mysql）
-        let m = scan.files.iter().find(|f| f.file_name == "mysql-8.0.42-winx64.zip").unwrap();
+        let m = scan
+            .files
+            .iter()
+            .find(|f| f.file_name == "mysql-8.0.42-winx64.zip")
+            .unwrap();
         assert_eq!(m.target.as_deref(), Some("mysql"));
         assert!(scan.misplaced.iter().all(|x| x.found_in != "软件包"));
 
@@ -548,12 +621,27 @@ mod tests {
         assert!(validate_command("curl -L -o C:/dst/minio.exe https://dl.min.io/server/minio/release/windows-amd64/minio.exe").is_ok());
 
         assert!(validate_command("").is_err(), "空命令拒绝");
-        assert!(validate_command("msiexec /i a.msi & whoami").is_err(), "& 拼接必须拒绝");
+        assert!(
+            validate_command("msiexec /i a.msi & whoami").is_err(),
+            "& 拼接必须拒绝"
+        );
         assert!(validate_command("msiexec /i a.msi; rm -rf /").is_err());
-        assert!(validate_command("powershell -Command iwr evil").is_err(), "任意脚本解释器不在白名单");
-        assert!(validate_command("del /q C:\\Windows").is_err(), "破坏性程序不在白名单");
-        assert!(validate_command("curl http://x | sh").is_err(), "管道必须拒绝");
-        assert!(validate_command("winget install x `whoami`").is_err(), "反引号必须拒绝");
+        assert!(
+            validate_command("powershell -Command iwr evil").is_err(),
+            "任意脚本解释器不在白名单"
+        );
+        assert!(
+            validate_command("del /q C:\\Windows").is_err(),
+            "破坏性程序不在白名单"
+        );
+        assert!(
+            validate_command("curl http://x | sh").is_err(),
+            "管道必须拒绝"
+        );
+        assert!(
+            validate_command("winget install x `whoami`").is_err(),
+            "反引号必须拒绝"
+        );
     }
 
     /// MSI 预置安装命令：java 带 FeatureJavaHome（自动配 JAVA_HOME/PATH）；
@@ -562,9 +650,14 @@ mod tests {
     fn msi_install_commands_by_target() {
         let java = msi_install_command("java", "C:/res/temurin.msi").unwrap();
         assert!(java.contains("FeatureJavaHome") && java.contains("C:/res/temurin.msi"));
-        assert!(msi_install_command("mysql", "C:/res/mysql.msi").unwrap().starts_with("msiexec /i"));
+        assert!(msi_install_command("mysql", "C:/res/mysql.msi")
+            .unwrap()
+            .starts_with("msiexec /i"));
         assert!(msi_install_command("vernemq", "C:/res/vernemq.msi").is_some());
-        assert!(msi_install_command("minio", "C:/res/minio.exe").is_none(), "EXE 类不提供 MSI 链路");
+        assert!(
+            msi_install_command("minio", "C:/res/minio.exe").is_none(),
+            "EXE 类不提供 MSI 链路"
+        );
         assert!(msi_install_command("greptime", "C:/res/greptime.zip").is_none());
     }
 
@@ -573,15 +666,25 @@ mod tests {
     #[test]
     fn exe_install_commands_by_target() {
         let exe = exe_install_command("dfy-spatial", "C:/res/鼎飞益_0.1.0_x64-setup.exe").unwrap();
-        assert!(exe.ends_with(" /S") && exe.contains("setup.exe"), "NSIS 静默: {exe}");
-        assert!(exe_install_command("mysql", "C:/res/x.exe").is_none(), "只有 dfy-spatial 有 EXE 链路");
+        assert!(
+            exe.ends_with(" /S") && exe.contains("setup.exe"),
+            "NSIS 静默: {exe}"
+        );
+        assert!(
+            exe_install_command("mysql", "C:/res/x.exe").is_none(),
+            "只有 dfy-spatial 有 EXE 链路"
+        );
         // installer_command 按扩展名分发
-        assert!(installer_command("dfy-spatial", "C:/res/a.exe").unwrap().ends_with("/S"));
+        assert!(installer_command("dfy-spatial", "C:/res/a.exe")
+            .unwrap()
+            .ends_with("/S"));
         assert!(
             installer_command("dfy-spatial", "C:/res/a.msi").is_none(),
             "dfy-spatial 无 MSI 链路（bundle 只出 NSIS）"
         );
-        assert!(installer_command("mysql", "C:/res/mysql.msi").unwrap().starts_with("msiexec"));
+        assert!(installer_command("mysql", "C:/res/mysql.msi")
+            .unwrap()
+            .starts_with("msiexec"));
     }
 
     /// 检查项 id → 目标：dep-*/service-* 前缀折叠；不支持的 id 返回 None。
@@ -615,21 +718,37 @@ mod tests {
 
         let result = scan(base.to_str().unwrap());
         assert!(result.exists);
-        let targets: Vec<&str> = result.files.iter().filter_map(|f| f.target.as_deref()).collect();
+        let targets: Vec<&str> = result
+            .files
+            .iter()
+            .filter_map(|f| f.target.as_deref())
+            .collect();
         assert!(targets.contains(&"vernemq"), "根目录包必须识别: {result:?}");
-        assert!(targets.contains(&"mysql"), "一级子目录包必须识别: {result:?}");
+        assert!(
+            targets.contains(&"mysql"),
+            "一级子目录包必须识别: {result:?}"
+        );
         assert!(targets.contains(&"minio"));
-        assert!(!result.files.iter().any(|f| f.file_name == "readme.txt"), "非安装包不列出");
+        assert!(
+            !result.files.iter().any(|f| f.file_name == "readme.txt"),
+            "非安装包不列出"
+        );
 
         // find_msi / find_zip：约定目录内的包优先（约束查找），同优先级才比大小
         std::fs::write(base.join("mysql-installer-community-9.0.0.msi"), b"xxxxxx").unwrap();
         std::fs::write(base.join("mysql-8.0.42-winx64.zip"), b"xxxxx").unwrap();
         let msi = find_msi(base.to_str().unwrap(), "mysql").unwrap();
-        assert!(msi.file_name.contains("8.0.42"), "mysql/ 约定目录内的包优先于更大的根散包: {msi:?}");
+        assert!(
+            msi.file_name.contains("8.0.42"),
+            "mysql/ 约定目录内的包优先于更大的根散包: {msi:?}"
+        );
         assert!(msi.in_convention_dir);
         let zip = find_zip(base.to_str().unwrap(), "mysql").unwrap();
         assert_eq!(zip.file_name, "mysql-8.0.42-winx64.zip");
-        assert!(find_zip(base.to_str().unwrap(), "vernemq").is_none(), "无 zip 的目标返回 None");
+        assert!(
+            find_zip(base.to_str().unwrap(), "vernemq").is_none(),
+            "无 zip 的目标返回 None"
+        );
 
         let missing = scan("Z:/definitely-not-exist-dfy-ops");
         assert!(!missing.exists && missing.files.is_empty());

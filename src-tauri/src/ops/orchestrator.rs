@@ -55,6 +55,9 @@ fn wait_ready(
     // 实际端口为准（registry 声明值作回退），否则改端口后永远等旧端口超时
     let probe_ports = if def.id == "edge-conductor" {
         crate::ops::edge_config::effective_ports(std::path::Path::new(&def.install_dir), &def.ports)
+    } else if matches!(def.id.as_str(), "nginx" | "dfy-ui") {
+        // 平台入口端口跟随 nginx.conf 实际 listen（80 被保留区间占用时安装期已自动换端口）
+        vec![crate::ops::nginx_config::site_port()]
     } else {
         def.ports.clone()
     };
@@ -84,7 +87,10 @@ fn wait_ready(
                 "INFO",
                 "wait_ready",
                 "ready",
-                &format!("id={id} 端口 {ports} 已就绪，等待耗时={:?}", start.elapsed()),
+                &format!(
+                    "id={id} 端口 {ports} 已就绪，等待耗时={:?}",
+                    start.elapsed()
+                ),
             );
             return Ok(());
         }
@@ -186,8 +192,14 @@ fn prepare_start(def: &ServiceDef) {
     if def.remote_only || def.static_site {
         return;
     }
-    if let Some(port) = def.ports.first() {
-        crate::ops::process::kill_port_occupants(*port);
+    // nginx 清的实际端口跟随 conf listen（自动换端口后 80 上的进程不该被误杀）
+    let port = if def.id == "nginx" {
+        crate::ops::nginx_config::site_port()
+    } else {
+        def.ports.first().copied().unwrap_or(0)
+    };
+    if port != 0 {
+        crate::ops::process::kill_port_occupants(port);
     }
 }
 

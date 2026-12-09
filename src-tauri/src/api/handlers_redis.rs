@@ -64,15 +64,16 @@ pub(crate) fn conn_err(e: redis::RedisError) -> String {
                 "连接被拒绝：目标地址没有 Redis 在监听——请到「连接配置」检查主机/端口，并确认远程 Redis 已启动".into()
             } else if lower.contains("timed out") || lower.contains("timeout") {
                 "连接超时：主机不可达（网络不通或防火墙拦截）——请到「连接配置」检查主机地址".into()
-            } else if lower.contains("resolve") || lower.contains("lookup") || lower.contains("name or service") {
+            } else if lower.contains("resolve")
+                || lower.contains("lookup")
+                || lower.contains("name or service")
+            {
                 "主机名无法解析——请到「连接配置」检查主机地址".into()
             } else {
                 format!("网络错误：{msg}")
             }
         }
-        _ if msg.contains("NOAUTH") => {
-            "该 Redis 需要密码认证——请到「连接配置」填写密码".into()
-        }
+        _ if msg.contains("NOAUTH") => "该 Redis 需要密码认证——请到「连接配置」填写密码".into(),
         _ => format!("Redis 操作失败：{msg}"),
     }
 }
@@ -84,7 +85,7 @@ fn parse_info(text: &str) -> Vec<(String, String)> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-    .collect()
+        .collect()
 }
 
 /// keyspace 节聚合：db0:keys=10,expires=1,avg_ttl=0 → (总 keys, 总 expires)。
@@ -249,7 +250,11 @@ pub async fn keys(
 ) -> Json<serde_json::Value> {
     let cred = redis_credential::load(&state_dir(&state));
     let pattern = q.pattern.trim().to_string();
-    let pattern = if pattern.is_empty() { "*".to_string() } else { pattern };
+    let pattern = if pattern.is_empty() {
+        "*".to_string()
+    } else {
+        pattern
+    };
     let kind = q.kind.trim().to_lowercase();
     let res = blocking(move || -> Result<serde_json::Value, String> {
         let mut conn = open_conn(&cred)?;
@@ -258,7 +263,11 @@ pub async fn keys(
         let mut all: Vec<String> = Vec::new();
         loop {
             let mut cmd = redis::cmd("SCAN");
-            cmd.arg(cursor).arg("MATCH").arg(&pattern).arg("COUNT").arg(500);
+            cmd.arg(cursor)
+                .arg("MATCH")
+                .arg(&pattern)
+                .arg("COUNT")
+                .arg(500);
             if !kind.is_empty() {
                 cmd.arg("TYPE").arg(&kind);
             }
@@ -365,7 +374,9 @@ pub async fn key_detail(
                     .arg(&name)
                     .query(&mut conn)
                     .map_err(conn_err)?;
-                let text = v.map(|b| display_bytes(&b)).unwrap_or_else(|| "<nil>".into());
+                let text = v
+                    .map(|b| display_bytes(&b))
+                    .unwrap_or_else(|| "<nil>".into());
                 (1, vec![vec!["值".into(), text]])
             }
             "hash" => {
@@ -440,7 +451,10 @@ pub async fn key_detail(
             }
             other => {
                 // stream 等扩展类型：给出类型提示，不解析内容
-                (0, vec![vec!["类型".into(), format!("{other}（暂不支持内容解析）")]])
+                (
+                    0,
+                    vec![vec!["类型".into(), format!("{other}（暂不支持内容解析）")]],
+                )
             }
         };
         Ok(json!({
@@ -473,7 +487,10 @@ pub async fn delete_key(
     let name = req.name;
     let res = blocking(move || -> Result<u64, String> {
         let mut conn = open_conn(&cred)?;
-        let n: u64 = redis::cmd("DEL").arg(&name).query(&mut conn).map_err(conn_err)?;
+        let n: u64 = redis::cmd("DEL")
+            .arg(&name)
+            .query(&mut conn)
+            .map_err(conn_err)?;
         if n == 0 {
             Err("删除数为 0（Key 可能已不存在）".to_string())
         } else {
@@ -504,9 +521,16 @@ pub async fn set_ttl(
     let res = blocking(move || -> Result<String, String> {
         let mut conn = open_conn(&cred)?;
         let n: u64 = if seconds == -1 {
-            redis::cmd("PERSIST").arg(&name).query(&mut conn).map_err(conn_err)?
+            redis::cmd("PERSIST")
+                .arg(&name)
+                .query(&mut conn)
+                .map_err(conn_err)?
         } else if seconds > 0 {
-            redis::cmd("EXPIRE").arg(&name).arg(seconds).query(&mut conn).map_err(conn_err)?
+            redis::cmd("EXPIRE")
+                .arg(&name)
+                .arg(seconds)
+                .query(&mut conn)
+                .map_err(conn_err)?
         } else {
             return Err("秒数必须为正整数，或 -1 表示永久".to_string());
         };
@@ -564,7 +588,10 @@ mod tests {
     /// 二进制安全：非 UTF-8 字节不再乱码/破坏行解析，而是显示占位符。
     #[test]
     fn display_bytes_marks_non_utf8() {
-        assert_eq!(display_bytes(&[0xFF, 0xFE, 0x00]), "<binary 3 字节，非 UTF-8 文本>");
+        assert_eq!(
+            display_bytes(&[0xFF, 0xFE, 0x00]),
+            "<binary 3 字节，非 UTF-8 文本>"
+        );
         assert_eq!(display_bytes("中文\n多行".as_bytes()), "中文\n多行");
     }
 
@@ -574,10 +601,8 @@ mod tests {
         let auth = redis::RedisError::from((redis::ErrorKind::AuthenticationFailed, "WRONGPASS"));
         assert!(conn_err(auth).contains("连接配置"));
 
-        let refused = redis::RedisError::from((
-            redis::ErrorKind::Io,
-            "Connection refused (os error 111)",
-        ));
+        let refused =
+            redis::RedisError::from((redis::ErrorKind::Io, "Connection refused (os error 111)"));
         let hint = conn_err(refused);
         assert!(hint.contains("连接被拒绝"), "{hint}");
         assert!(hint.contains("连接配置"), "{hint}");

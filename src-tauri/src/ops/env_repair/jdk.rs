@@ -3,8 +3,7 @@
 //! 探测口径：PATH java 是第一事实；已装 JDK 清单只在 PATH 不达标时才盘点。
 
 #[cfg(target_os = "windows")]
-use super::{JDK_MANAGED_HOME};
-
+use super::JDK_MANAGED_HOME;
 
 #[derive(Debug, Clone)]
 pub struct JavaInstall {
@@ -33,7 +32,10 @@ pub fn probe_home_version(home: &str) -> Option<(u32, u32, u32)> {
     } else {
         format!("{home}/bin/java")
     };
-    let out = std::process::Command::new(exe).arg("-version").output().ok()?;
+    let out = std::process::Command::new(exe)
+        .arg("-version")
+        .output()
+        .ok()?;
     let text = if out.stderr.is_empty() {
         String::from_utf8_lossy(&out.stdout).to_string()
     } else {
@@ -138,8 +140,13 @@ fn utf16le_bytes(s: &str) -> Vec<u8> {
 
 #[cfg(target_os = "windows")]
 fn utf16le_to_string(b: &[u8]) -> String {
-    let words: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    String::from_utf16_lossy(&words).trim_end_matches('\0').to_string()
+    let words: Vec<u16> = b
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&words)
+        .trim_end_matches('\0')
+        .to_string()
 }
 
 /// 广播环境变量变更（新开终端/Explorer 无需重启即可读到）。
@@ -236,10 +243,7 @@ pub fn ensure_user_path_entry(entry: &str) -> Result<bool, String> {
         {
             return Ok(false);
         }
-        let mut parts: Vec<&str> = raw
-            .split(';')
-            .filter(|p| !p.trim().is_empty())
-            .collect();
+        let mut parts: Vec<&str> = raw.split(';').filter(|p| !p.trim().is_empty()).collect();
         parts.push(entry);
         write_user_path_raw(&parts.join(";"), vtype)?;
         Ok(true)
@@ -258,10 +262,7 @@ pub fn remove_user_path_entry(entry: &str) -> Result<bool, String> {
     {
         let (raw, vtype) = read_user_path_raw()?;
         let target = norm_path_entry(entry);
-        let all: Vec<&str> = raw
-            .split(';')
-            .filter(|p| !p.trim().is_empty())
-            .collect();
+        let all: Vec<&str> = raw.split(';').filter(|p| !p.trim().is_empty()).collect();
         let kept: Vec<&str> = all
             .iter()
             .copied()
@@ -283,7 +284,7 @@ pub fn remove_user_path_entry(entry: &str) -> Result<bool, String> {
 /// 写用户级 JAVA_HOME（REG_SZ）并广播。
 #[cfg(target_os = "windows")]
 pub(super) fn set_user_java_home(home: &str) -> Result<(), String> {
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE, RegType};
+    use winreg::enums::{RegType, HKEY_CURRENT_USER, KEY_SET_VALUE};
     use winreg::{RegKey, RegValue};
     let root = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags("Environment", KEY_SET_VALUE)
@@ -319,7 +320,12 @@ pub fn java_env_ensure() -> Result<(bool, bool), String> {
             .as_deref()
             .map(|v| v.trim().trim_end_matches('\\').eq_ignore_ascii_case(&home))
             .unwrap_or(false);
-        let jh_written = if matches { false } else { set_user_java_home(&home)?; true };
+        let jh_written = if matches {
+            false
+        } else {
+            set_user_java_home(&home)?;
+            true
+        };
         let bin = format!("{home}\\bin");
         let path_added = ensure_user_path_entry(&bin)?;
         Ok((jh_written, path_added))
@@ -346,10 +352,7 @@ pub fn installed_jdks() -> Vec<JavaInstall> {
     // 而本进程的环境变量是启动时快照——不重启平台 env::var 永远看不见。注册表
     // 是配置的事实源，必须实时读，否则「手动装 + 手动配」的机器检测不符。
     for (hive, sub) in [
-        (
-            HKEY_CURRENT_USER,
-            r"Environment",
-        ),
+        (HKEY_CURRENT_USER, r"Environment"),
         (
             HKEY_LOCAL_MACHINE,
             r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
@@ -371,7 +374,12 @@ pub fn installed_jdks() -> Vec<JavaInstall> {
                     continue;
                 }
                 // probe_home_version 需要 {home}\bin\java.exe；PATH 段常是 ...\bin，归一化到父目录
-                let home = if s.rsplit('\\').next().map(|x| x.eq_ignore_ascii_case("bin")).unwrap_or(false) {
+                let home = if s
+                    .rsplit('\\')
+                    .next()
+                    .map(|x| x.eq_ignore_ascii_case("bin"))
+                    .unwrap_or(false)
+                {
                     std::path::Path::new(s)
                         .parent()
                         .map(|p| p.to_string_lossy().to_string())
@@ -401,7 +409,9 @@ pub fn installed_jdks() -> Vec<JavaInstall> {
             continue;
         };
         for name in root.enum_keys().flatten() {
-            let Ok(k) = root.open_subkey(&name) else { continue };
+            let Ok(k) = root.open_subkey(&name) else {
+                continue;
+            };
             for val in ["JavaHome", "Path"] {
                 if let Ok(p) = k.get_value::<String, _>(val) {
                     if !p.is_empty() {
@@ -440,7 +450,10 @@ pub fn installed_jdks() -> Vec<JavaInstall> {
 /// macOS（dev 机参考）：`/usr/libexec/java_home -V` 列出全部 JVM。
 #[cfg(target_os = "macos")]
 pub fn installed_jdks() -> Vec<JavaInstall> {
-    let Ok(out) = std::process::Command::new("/usr/libexec/java_home").arg("-V").output() else {
+    let Ok(out) = std::process::Command::new("/usr/libexec/java_home")
+        .arg("-V")
+        .output()
+    else {
         return vec![];
     };
     let text = String::from_utf8_lossy(&out.stderr);

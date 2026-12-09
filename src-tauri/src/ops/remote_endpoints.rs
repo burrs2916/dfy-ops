@@ -49,8 +49,7 @@ pub fn save(config_dir: &Path, service_id: &str, endpoint: &RemoteEndpoint) -> R
     let mut all = load_all(config_dir);
     all.insert(service_id.to_string(), endpoint.clone());
     std::fs::create_dir_all(config_dir).map_err(|e| format!("无法创建配置目录：{e}"))?;
-    let bytes =
-        serde_json::to_vec_pretty(&all).map_err(|e| format!("端点序列化失败：{e}"))?;
+    let bytes = serde_json::to_vec_pretty(&all).map_err(|e| format!("端点序列化失败：{e}"))?;
     std::fs::write(path(config_dir), bytes).map_err(|e| format!("写入端点文件失败：{e}"))
 }
 
@@ -97,7 +96,8 @@ mod tests {
     /// 旧版本配置文件没有 username 字段：serde default 必须兜住，不能反序列化失败。
     #[test]
     fn legacy_config_without_username_loads() {
-        let dir = std::env::temp_dir().join(format!("dfy-ops-remote-ep-legacy-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("dfy-ops-remote-ep-legacy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(

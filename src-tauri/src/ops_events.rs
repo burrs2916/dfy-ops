@@ -41,7 +41,10 @@ pub fn record(actor: &str, target: &str, action: &str, ok: bool, detail: &str) {
     }
     if let Ok(meta) = std::fs::metadata(p) {
         if meta.len() >= MAX_FILE_SIZE {
-            let _ = std::fs::OpenOptions::new().write(true).truncate(true).open(p);
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(p);
         }
     }
     let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
@@ -60,7 +63,11 @@ pub fn record(actor: &str, target: &str, action: &str, ok: bool, detail: &str) {
         "ok": ok,
         "detail": detail,
     });
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)
+    {
         use std::io::Write;
         // 整行拼好再一次 write_all（同 debug_log::write_line）：
         // writeln! 分段写会与并发写入穿插，事件行被撕裂就没法回看了
@@ -85,7 +92,9 @@ pub struct OpsEvent {
 /// 读最近 `limit` 条事件（时间倒序：最新在前）。
 pub fn recent(limit: usize) -> Vec<OpsEvent> {
     let Some(p) = path() else { return Vec::new() };
-    let Ok(text) = std::fs::read_to_string(p) else { return Vec::new() };
+    let Ok(text) = std::fs::read_to_string(p) else {
+        return Vec::new();
+    };
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(limit.max(1));
     lines[start..]
@@ -125,7 +134,9 @@ pub fn clear() {
 /// 删除单条事件（按 id 定位；旧格式无 id 的行保留不动）。
 pub fn remove(id: &str) -> bool {
     let Some(p) = path() else { return false };
-    let Ok(text) = std::fs::read_to_string(p) else { return false };
+    let Ok(text) = std::fs::read_to_string(p) else {
+        return false;
+    };
     let kept: Vec<&str> = text
         .lines()
         .filter(|l| {

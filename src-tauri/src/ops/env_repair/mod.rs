@@ -16,15 +16,14 @@
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 
-pub mod jdk;
 pub mod install;
+pub mod jdk;
 pub mod preflight;
 pub mod uninstall;
 
-pub use jdk::*;
 pub use install::*;
+pub use jdk::*;
 pub use uninstall::*;
-
 
 /// 修复任务状态（全局单例；前端轮询 GET /api/env/repair/status）。
 #[derive(Debug, Clone, Serialize, Default)]
@@ -102,7 +101,14 @@ pub fn nginx_running() -> bool {
 }
 
 /// 环境检查全量缓存类型（修复完成后清空，让下一次 /api/env 重新实测而非用 60s 旧缓存）。
-pub type EnvCache = Arc<Mutex<Option<(std::time::Instant, Vec<crate::ops::environment::ServiceEnvReport>)>>>;
+pub type EnvCache = Arc<
+    Mutex<
+        Option<(
+            std::time::Instant,
+            Vec<crate::ops::environment::ServiceEnvReport>,
+        )>,
+    >,
+>;
 
 /// 平台管理的 JDK 免安装目录（zip 解压即用，无 MSI 产品、无注册表残留；
 /// 与 mysql/redis 的 C:\services 同风格）。检测优先级最高：有 bin\java.exe 即达标。
@@ -112,7 +118,6 @@ pub const JDK_MANAGED_HOME: &str = "C:\\services\\jdk";
 /// 2026-11-03 定案：平台标准 JDK 17（向下兼容跑 JDK8 字节码），不再按 8 引导。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub const JDK_DEFAULT_MAJOR: u32 = 17;
-
 
 /// 收尾：更新任务终态 + 完成事件落 ops-events.jsonl + 清空环境检查缓存。
 ///
@@ -133,7 +138,11 @@ async fn finish(state: Arc<RepairState>, env_cache: EnvCache, ok: bool, error: S
         j.running = false;
         j.stage = "done".into();
         j.ok = Some(ok);
-        j.error = if error.is_empty() { None } else { Some(error.clone()) };
+        j.error = if error.is_empty() {
+            None
+        } else {
+            Some(error.clone())
+        };
     });
     // 完成事件：actor 按操作类别区分——安装是管线行为（installer），
     // 卸载由用户在界面发起（user）；action 直接用 op（install/uninstall）
@@ -144,7 +153,11 @@ async fn finish(state: Arc<RepairState>, env_cache: EnvCache, ok: bool, error: S
             } else {
                 format!("任务失败：{}", error.chars().take(160).collect::<String>())
             };
-            let actor = if op == "uninstall" { "user" } else { "installer" };
+            let actor = if op == "uninstall" {
+                "user"
+            } else {
+                "installer"
+            };
             // debug.log 同步留痕：ops_events 只进事件时间轴（可被用户清理），
             // 排查「装完状态没更新/成功没成功」时 debug.log 必须有完成行兜底
             crate::debug_log::entry(
@@ -152,7 +165,10 @@ async fn finish(state: Arc<RepairState>, env_cache: EnvCache, ok: bool, error: S
                 if ok { "INFO" } else { "ERROR" },
                 "repair_job",
                 "finish",
-                &format!("op={op} target={t} 结果={} {detail}", if ok { "成功" } else { "失败" }),
+                &format!(
+                    "op={op} target={t} 结果={} {detail}",
+                    if ok { "成功" } else { "失败" }
+                ),
             );
             crate::ops_events::record(actor, t, &op, ok, &detail);
         }

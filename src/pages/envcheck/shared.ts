@@ -1,17 +1,11 @@
 import type { CheckStatus } from "../../types";
 
-/** 状态→颜色（MUI severity 语义） */
-export const STATUS_COLOR: Record<CheckStatus, "success" | "warning" | "error"> = {
-  pass: "success",
-  warn: "warning",
-  fail: "error",
-};
-
 /** 状态→中文标签 */
 export const STATUS_LABEL: Record<CheckStatus, string> = {
   pass: "满足",
   warn: "警告",
   fail: "缺失",
+  waiting: "等待上游",
 };
 
 /** 状态→十六进制色（用于非 MUI 组件，如 Dot 原始 CSS） */
@@ -19,41 +13,9 @@ export const STATUS_HEX: Record<CheckStatus, string> = {
   pass: "#1e3f66",
   warn: "#BA7517",
   fail: "#A32D2D",
+  waiting: "#3D6B99",
 };
 
-/** ack 状态持久化（localStorage key） */
-export const ACK_KEY = "dfy-ops:ack";
-export function loadAck(): Set<string> {
-  try {
-    const raw = localStorage.getItem(ACK_KEY);
-    return new Set(raw ? (JSON.parse(raw) as string[]) : []);
-  } catch {
-    return new Set();
-  }
-}
-export function saveAck(set: Set<string>) {
-  try {
-    localStorage.setItem(ACK_KEY, JSON.stringify([...set]));
-  } catch {
-    /* ignore */
-  }
-}
-export function ackId(reportId: string, itemId: string) {
-  return `${reportId}::${itemId}`;
-}
-
-/** 与后端 ops/resource.rs 的 repair_target 口径一致：dep- 与 service- 前缀折叠后匹配。
- *  云端三件套（nginx/dfy-backend/dfy-ui）与边缘计算（edge-conductor）支持资源目录一键安装；
- *  Redis/VerneMQ/MinIO/GreptimeDB 均为远程部署，问题项走「去远程部署」配置。 */
-export const REPAIR_TARGETS = new Set([
-  "java",
-  "mysql",
-  "nginx",
-  "dfy-backend",
-  "dfy-ui",
-  "edge-conductor",
-  "gateway-console",
-]);
 /** 纯远程部署的软件：不进待安装/已安装列表（本机不安装、无安装包可识别），
  *  集中在「远程部署」区配置地址与访问密码。与后端 ServiceDef.remoteOnly 同口径。
  *  注意：GreptimeDB 不在此列——它已随边缘计算捆绑本地化（edge-conductor\greptimedb，
@@ -61,17 +23,6 @@ export const REPAIR_TARGETS = new Set([
 export const FIXED_REMOTE = new Set(["redis", "vernemq", "minio"]);
 /** 有平台托管端点的远程服务（「远程部署」面板可配地址/密码）——与面板 SERVICES 同口径。 */
 export const MANAGED_ENDPOINT_TARGETS = new Set(["redis", "vernemq", "minio", "greptime"]);
-export function repairTarget(checkId: string): string | null {
-  const c = checkId.replace(/^dep-/, "").replace(/^service-/, "");
-  // GreptimeDB 的安装/修复随边缘计算管线走（捆绑体：程序 + 时序库 + 配置一起装）
-  if (c === "greptime") return "edge-conductor";
-  return REPAIR_TARGETS.has(c) ? c : null;
-}
-/** 折叠后命中的检查项 → 引导去「远程部署」配置页（地址/密码都在那里改）。 */
-export function configTarget(checkId: string): string | null {
-  const c = checkId.replace(/^dep-/, "").replace(/^service-/, "");
-  return FIXED_REMOTE.has(c) ? c : null;
-}
 
 /** 软件中文名 */
 export const TARGET_LABEL: Record<string, string> = {
@@ -114,7 +65,7 @@ export const TARGET_DESC: Record<string, string> = {
   vernemq: "MQTT 消息队列（远程）",
   minio: "对象存储（远程）",
   greptime: "时序数据库 · 随边缘计算捆绑",
-  nginx: "反向代理 · 80 端口",
+  nginx: "反向代理 · 平台入口",
   "dfy-spatial": "矿井喷雾降尘智能管控 · 桌面应用 (NSIS)",
   "dfy-backend": "Spring Boot · 48085",
   "dfy-ui": "Vue3 管理后台 · 静态托管",

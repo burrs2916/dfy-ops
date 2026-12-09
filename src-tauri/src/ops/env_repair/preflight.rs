@@ -267,7 +267,9 @@ mod tests {
         assert!(text.contains("# url: jdbc:mysql://old/useSSL=false 注释行不动"));
         assert!(text.contains("?characterEncoding=utf8 # 无 useSSL 不动"));
         // 幂等：第二次无改动、不重写
-        assert!(repair_legacy_mysql_urls(dir.to_str().unwrap()).unwrap().is_empty());
+        assert!(repair_legacy_mysql_urls(dir.to_str().unwrap())
+            .unwrap()
+            .is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -285,7 +287,12 @@ mod tests {
             "        master:\n          url: jdbc:mysql://127.0.0.1:3306/dfy_base_db?useSSL=false # 主库\r\n",
         )
         .unwrap();
-        assert_eq!(repair_legacy_mysql_urls(dir.to_str().unwrap()).unwrap().len(), 1);
+        assert_eq!(
+            repair_legacy_mysql_urls(dir.to_str().unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
             text.contains("useSSL=false&allowPublicKeyRetrieval=true # 主库\r\n"),
@@ -305,11 +312,8 @@ mod tests {
 
     #[test]
     fn backend_log_tail_returns_last_lines_without_ansi() {
-        let dir = std::env::temp_dir().join(format!(
-            "dfyops-tail-{}-{}",
-            std::process::id(),
-            line!()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("dfyops-tail-{}-{}", std::process::id(), line!()));
         std::fs::create_dir_all(dir.join("logs")).unwrap();
         std::fs::write(
             dir.join("logs").join("dfy-server.log"),

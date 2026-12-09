@@ -69,13 +69,7 @@ impl ProcManager {
     /// 走 `is_running`（内部 try_wait 会回收死进程句柄），确保「崩了但未回收」
     /// 的服务也能进入重启名单。
     pub fn keepalive_candidates(&self) -> Vec<String> {
-        let ever: Vec<String> = self
-            .ever_started
-            .lock()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
+        let ever: Vec<String> = self.ever_started.lock().unwrap().keys().cloned().collect();
         ever.into_iter()
             .filter(|id| !self.is_suppressed(id) && !self.is_running(id))
             .collect()
@@ -220,10 +214,7 @@ impl ProcManager {
         map.insert(id.to_string(), child);
         // 显式启动解除保活抑制；并记录「平台拉起过」供看门狗接管
         self.suppressed.lock().unwrap().remove(id);
-        self.ever_started
-            .lock()
-            .unwrap()
-            .insert(id.to_string(), ());
+        self.ever_started.lock().unwrap().insert(id.to_string(), ());
         Ok(())
     }
 
@@ -246,10 +237,7 @@ impl ProcManager {
                 &format!("id={id} pid={}（杀整个进程树）", child.id()),
             );
             // 显式停止：保活看门狗不再自动拉起，直到下一次显式 start
-            self.suppressed
-                .lock()
-                .unwrap()
-                .insert(id.to_string(), ());
+            self.suppressed.lock().unwrap().insert(id.to_string(), ());
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::process::CommandExt;
@@ -262,13 +250,21 @@ impl ProcManager {
                     Ok(o) if o.status.success() => "taskkill 成功".to_string(),
                     Ok(o) => format!(
                         "taskkill 非零退出：{}",
-                        String::from_utf8_lossy(&o.stderr).trim().chars().take(120).collect::<String>()
+                        String::from_utf8_lossy(&o.stderr)
+                            .trim()
+                            .chars()
+                            .take(120)
+                            .collect::<String>()
                     ),
                     Err(e) => format!("taskkill 调用失败：{e}"),
                 };
                 crate::debug_log::entry(
                     PROC_SCOPE,
-                    if out.as_ref().map(|o| o.status.success()).unwrap_or(false) { "INFO" } else { "WARN" },
+                    if out.as_ref().map(|o| o.status.success()).unwrap_or(false) {
+                        "INFO"
+                    } else {
+                        "WARN"
+                    },
                     "stop",
                     "taskkill",
                     &format!("id={id} {note}"),
@@ -295,7 +291,9 @@ impl ProcManager {
                 "done",
                 &format!(
                     "id={id} 句柄回收{} 耗时={:?}",
-                    waited.map(|s| format!("exit={}", s.code().unwrap_or(-1))).unwrap_or_else(|e| format!("失败：{e}")),
+                    waited
+                        .map(|s| format!("exit={}", s.code().unwrap_or(-1)))
+                        .unwrap_or_else(|e| format!("失败：{e}")),
                     t0.elapsed()
                 ),
             );
@@ -350,7 +348,10 @@ impl ProcManager {
         std::thread::spawn(move || {
             let mut child = child;
             let marker = match child.wait() {
-                Ok(s) => format!("\n==== 构建结束：exit code {} ====\n", s.code().unwrap_or(-1)),
+                Ok(s) => format!(
+                    "\n==== 构建结束：exit code {} ====\n",
+                    s.code().unwrap_or(-1)
+                ),
                 Err(e) => format!("\n==== 构建等待失败：{} ====\n", e),
             };
             if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -398,7 +399,10 @@ pub fn kill_port_occupants(port: u16) -> Vec<u32> {
                     if ok { "INFO" } else { "WARN" },
                     "start_prepare",
                     "kill_port_orphan",
-                    &format!("port={port} pid={pid} 清理{}", if ok { "成功" } else { "失败" }),
+                    &format!(
+                        "port={port} pid={pid} 清理{}",
+                        if ok { "成功" } else { "失败" }
+                    ),
                 );
                 if ok {
                     killed.push(pid);
@@ -729,9 +733,16 @@ fn is_tool_noise(comm: &str) -> bool {
         return true;
     }
     // macOS comm 可能被截断（MAXCOMLEN），故用包含匹配且只匹配噪音侧
-    ["Helper", "Trae", "CodeBuddy", "WorkBuddy", "Cursor", "LanguageServer"]
-        .iter()
-        .any(|k| base.contains(k))
+    [
+        "Helper",
+        "Trae",
+        "CodeBuddy",
+        "WorkBuddy",
+        "Cursor",
+        "LanguageServer",
+    ]
+    .iter()
+    .any(|k| base.contains(k))
 }
 
 /// 反查给定 PID 集合正在 LISTEN 的本地端口（去重升序）。Unix 专用：
@@ -953,7 +964,10 @@ mod tests {
             "大小写/.exe 差异必须折叠为同一镜像键，PID 全保留"
         );
         assert_eq!(map.get("mysqld"), Some(&vec![812]));
-        assert!(!map.contains_key("java.exe"), "归一化后不得出现带 .exe 的键");
+        assert!(
+            !map.contains_key("java.exe"),
+            "归一化后不得出现带 .exe 的键"
+        );
         // 非数据行（INFO 提示/表头）不得产生假 PID
         assert_eq!(map.len(), 2);
     }

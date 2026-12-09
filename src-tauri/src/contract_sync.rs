@@ -68,9 +68,26 @@ fn service_status_contract() {
     assert_keys(
         &serde_json::to_value(&s).unwrap(),
         &[
-            "id", "name", "kind", "running", "runState", "healthy", "ports", "dependsOn",
-            "isDaemon", "thirdParty", "remoteOnly", "remoteEndpoint", "staticSite", "installed", "description",
-            "installDir", "buildCmd", "runCmd", "healthUrl", "logPaths",
+            "id",
+            "name",
+            "kind",
+            "running",
+            "runState",
+            "healthy",
+            "ports",
+            "dependsOn",
+            "isDaemon",
+            "thirdParty",
+            "remoteOnly",
+            "remoteEndpoint",
+            "staticSite",
+            "installed",
+            "description",
+            "installDir",
+            "buildCmd",
+            "runCmd",
+            "healthUrl",
+            "logPaths",
         ],
     );
     // RunState 枚举值
@@ -107,7 +124,9 @@ fn env_report_contract() {
     assert_keys(&v, &["id", "name", "overall", "items"]);
     assert_keys(
         &v["items"][0],
-        &["id", "name", "category", "status", "expected", "actual", "isFatal", "fixHint"],
+        &[
+            "id", "name", "category", "status", "expected", "actual", "isFatal", "fixHint",
+        ],
     );
     for (val, expect) in [
         (CheckStatus::Pass, "pass"),
@@ -183,7 +202,10 @@ fn ai_config_public_contract() {
     };
     let v = cfg.public_config();
     assert_keys(&v, &["providers", "endpoints", "models", "activeModelId"]);
-    assert_keys(&v["providers"][0], &["id", "name", "apiKey", "keySet", "enabled"]);
+    assert_keys(
+        &v["providers"][0],
+        &["id", "name", "apiKey", "keySet", "enabled"],
+    );
     assert_keys(
         &v["endpoints"][0],
         &["id", "providerId", "name", "apiType", "baseUrl", "enabled"],

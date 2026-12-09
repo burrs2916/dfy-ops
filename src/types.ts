@@ -65,7 +65,7 @@ export interface LogsResponse {
   logs: string;
 }
 
-export type CheckStatus = "pass" | "warn" | "fail";
+export type CheckStatus = "pass" | "warn" | "fail" | "waiting";
 
 export interface EnvCheckItem {
   /** 稳定 id（修复建议/前端键控），不随显示名变化 */

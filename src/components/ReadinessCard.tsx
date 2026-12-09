@@ -202,18 +202,21 @@ export default function ReadinessCard({
       });
       continue;
     }
-    // 5. 环境检查不满足：点名具体的缺失项（缺什么一眼可见）
+    // 5. 环境检查不满足：点名具体的缺失项（缺什么一眼可见）。
+    // 「等待上游」不是缺陷（依赖没起来是时序问题），不进就绪告警清单。
     const env = envMap[s.id];
-    if (env && env.overall !== "pass") {
-      const bad = env.items.filter((i) => i.status !== "pass").slice(0, 2);
+    if (env && env.overall !== "pass" && env.overall !== "waiting") {
+      const bad = env.items.filter((i) => i.status === "fail" || i.status === "warn").slice(0, 2);
       const detail = bad
-        .map((i) => `${i.name}${i.status === "fail" ? "（缺失）" : "（警告）"}`)
+        .map((i) =>
+          i.status === "fail" ? `${i.name}（缺失）` : `${i.name}（警告）`
+        )
         .join("、");
       actions.push({
         key: `env-${s.id}`,
         severity: env.overall === "fail" ? "error" : "warning",
         icon: <SettingsSuggest fontSize="small" />,
-        text: `${s.name}：${detail}${env.items.filter((i) => i.status !== "pass").length > 2 ? " 等" : ""}`,
+        text: `${s.name}：${detail}${env.items.filter((i) => i.status === "fail" || i.status === "warn").length > 2 ? " 等" : ""}`,
         action: "去修复",
         // 带 service 参数：修复中心直接定位滚动到该服务的报告分区
         onAct: () => navigate(`/env?service=${s.id}`),

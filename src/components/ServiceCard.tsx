@@ -33,11 +33,12 @@ const KIND_LABEL: Record<string, string> = {
 
 function envChip(env?: ServiceEnvReport) {
   if (!env) return null;
-  const missing = env.items.filter((it) => it.status !== "pass").length;
-  const map: Record<CheckStatus, { label: string; color: "success" | "warning" | "error" }> = {
+  const issue = env.items.filter((it) => it.status === "fail" || it.status === "warn").length;
+  const map: Record<CheckStatus, { label: string; color: "success" | "warning" | "error" | "info" }> = {
     pass: { label: "环境满足", color: "success" },
-    warn: { label: `环境警告 ${missing}`, color: "warning" },
-    fail: { label: `环境缺失 ${missing}`, color: "error" },
+    warn: { label: `环境警告 ${issue}`, color: "warning" },
+    fail: { label: `环境缺失 ${issue}`, color: "error" },
+    waiting: { label: "等待上游", color: "info" },
   };
   const m = map[env.overall];
   return <Chip size="small" label={m.label} color={m.color} variant="outlined" />;

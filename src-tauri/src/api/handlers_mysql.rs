@@ -20,9 +20,7 @@ use crate::ops::mysql_credential::{self, MysqlCredential};
 /// 在嵌套层）→ MySQL Installer 常见安装位 → PATH。exe 传 "mysql.exe" /
 /// "mysqldump.exe"。PATH 条目（不含路径分隔符）以 --version 实跑验证。
 fn tool_candidates(registry_dir: &str, exe: &str) -> Vec<String> {
-    let bin = |base: &std::path::Path| {
-        base.join("bin").join(exe).to_string_lossy().to_string()
-    };
+    let bin = |base: &std::path::Path| base.join("bin").join(exe).to_string_lossy().to_string();
     let root = std::path::Path::new(registry_dir);
     let mut out = vec![bin(root)];
     if let Ok(entries) = std::fs::read_dir(root) {
@@ -34,7 +32,9 @@ fn tool_candidates(registry_dir: &str, exe: &str) -> Vec<String> {
         }
     }
     for v in ["8.4", "8.0", "5.7"] {
-        out.push(format!(r"C:\Program Files\MySQL\MySQL Server {v}\bin\{exe}"));
+        out.push(format!(
+            r"C:\Program Files\MySQL\MySQL Server {v}\bin\{exe}"
+        ));
     }
     out.push(exe.to_string());
     out
@@ -116,7 +116,9 @@ fn sql_quote(s: &str) -> String {
 /// 标识符合法性（库名/表名/列名）：字母数字（含中文）、下划线、$。
 /// 校验通过后可安全用反引号包裹，杜绝标识符注入。
 fn valid_ident(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
 /// 反引号包裹标识符（调用前必须过 valid_ident）。
@@ -127,11 +129,7 @@ fn quote_ident(s: &str) -> String {
 /// 删除类操作（删库/删表/清空）前的自动备份：mysqldump 导出整库到
 /// config/backups/mysql_{db}_{epoch}.sql。产品硬性要求——删除前必须先备份，
 /// 备份失败则中止删除。
-fn backup_database(
-    state: &AppState,
-    cred: &MysqlCredential,
-    db: &str,
-) -> Result<String, String> {
+fn backup_database(state: &AppState, cred: &MysqlCredential, db: &str) -> Result<String, String> {
     let dir = registry_install_dir(state, "mysql");
     let dump = find_tool(tool_candidates(&dir, "mysqldump.exe"), "mysqldump")?;
     let backup_dir = state.config_dir.join("backups");
@@ -141,8 +139,7 @@ fn backup_database(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let file = backup_dir.join(format!("mysql_{db}_{ts}.sql"));
-    let out_file =
-        std::fs::File::create(&file).map_err(|e| format!("无法创建备份文件：{e}"))?;
+    let out_file = std::fs::File::create(&file).map_err(|e| format!("无法创建备份文件：{e}"))?;
     let port = cred.port.to_string();
     let mut cmd = std::process::Command::new(&dump);
     cmd.args([
@@ -160,11 +157,17 @@ fn backup_database(
         cmd.arg(format!("-p{}", cred.password));
     }
     cmd.stdout(std::process::Stdio::from(out_file));
-    let out = cmd.output().map_err(|e| format!("无法启动 mysqldump：{e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("无法启动 mysqldump：{e}"))?;
     if !out.status.success() {
         let _ = std::fs::remove_file(&file);
         let tail = stderr_error_tail(&String::from_utf8_lossy(&out.stderr));
-        return Err(if tail.is_empty() { "mysqldump 执行失败".into() } else { tail });
+        return Err(if tail.is_empty() {
+            "mysqldump 执行失败".into()
+        } else {
+            tail
+        });
     }
     Ok(file.to_string_lossy().to_string())
 }
@@ -178,7 +181,14 @@ fn run_sql(
     database: Option<&str>,
 ) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
     let client = mysql_client(state)?;
-    run_sql_with(&client, cred.port, &cred.user, &cred.password, sql, database)
+    run_sql_with(
+        &client,
+        cred.port,
+        &cred.user,
+        &cred.password,
+        sql,
+        database,
+    )
 }
 
 /// 用显式连接参数执行一条 SQL（测试连接用：参数来自请求，不读托管凭据）。
@@ -192,7 +202,16 @@ fn run_sql_with(
 ) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
     let port = port.to_string();
     let mut cmd = std::process::Command::new(client);
-    cmd.args(["-h", "127.0.0.1", "-P", &port, "-u", user, "--default-character-set=utf8mb4", "-B"]);
+    cmd.args([
+        "-h",
+        "127.0.0.1",
+        "-P",
+        &port,
+        "-u",
+        user,
+        "--default-character-set=utf8mb4",
+        "-B",
+    ]);
     if !password.is_empty() {
         cmd.arg(format!("-p{}", password));
     }
@@ -200,10 +219,16 @@ fn run_sql_with(
         cmd.arg(db);
     }
     cmd.arg("-e").arg(sql);
-    let out = cmd.output().map_err(|e| format!("无法启动 mysql 客户端：{e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("无法启动 mysql 客户端：{e}"))?;
     if !out.status.success() {
         let tail = stderr_error_tail(&String::from_utf8_lossy(&out.stderr));
-        return Err(if tail.is_empty() { "SQL 执行失败（未知错误）".into() } else { tail });
+        return Err(if tail.is_empty() {
+            "SQL 执行失败（未知错误）".into()
+        } else {
+            tail
+        });
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let mut lines = text.lines().filter(|l| !l.is_empty());
@@ -283,7 +308,11 @@ pub async fn overview(State(state): State<Arc<AppState>>) -> Json<serde_json::Va
             .ok()
             .and_then(|(_, rows)| rows.first().and_then(|r| r.first().cloned()));
         let dbs: Vec<String> = run_sql(&state, &cred, "SHOW DATABASES", None)
-            .map(|(_, rows)| rows.into_iter().filter_map(|r| r.into_iter().next()).collect())
+            .map(|(_, rows)| {
+                rows.into_iter()
+                    .filter_map(|r| r.into_iter().next())
+                    .collect()
+            })
             .unwrap_or_default();
         // 错误透传真实原因（客户端未找到 / Access denied / 拒绝连接），
         // 不再一律归因为密码不对
@@ -323,7 +352,10 @@ pub struct ExecReq {
 }
 
 /// POST /api/mysql/exec —— SQL 控制台：单语句执行，SELECT/SHOW 返回结果集。
-pub async fn exec(State(state): State<Arc<AppState>>, Json(req): Json<ExecReq>) -> Json<serde_json::Value> {
+pub async fn exec(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ExecReq>,
+) -> Json<serde_json::Value> {
     let sql = req.sql.trim().trim_end_matches(';').to_string();
     if sql.is_empty() {
         return Json(json!({ "ok": false, "error": "SQL 语句为空" }));
@@ -347,8 +379,16 @@ pub struct DbQuery {
 }
 
 /// GET /api/mysql/tables?db= —— 库内表列表（information_schema：行数估算 + 大小 + 注释）。
-pub async fn tables(State(state): State<Arc<AppState>>, Query(q): Query<DbQuery>) -> Json<serde_json::Value> {
-    if !q.db.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') || q.db.is_empty() {
+pub async fn tables(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DbQuery>,
+) -> Json<serde_json::Value> {
+    if !q
+        .db
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        || q.db.is_empty()
+    {
         return Json(json!({ "ok": false, "error": "库名含非法字符" }));
     }
     let cred = mysql_credential::load(&state.config_dir);
@@ -420,7 +460,9 @@ fn default_host() -> String {
 }
 
 fn valid_name(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// 权限档位对应的 GRANT 权限清单（新建用户与调整权限共用）。
@@ -441,7 +483,12 @@ pub async fn create_user(
     if !valid_name(&req.user) {
         return Json(json!({ "ok": false, "error": "用户名只能包含字母、数字、下划线、连字符" }));
     }
-    if !req.host.chars().all(|c| c.is_ascii_alphanumeric() || "._-%".contains(c)) || req.host.is_empty() {
+    if !req
+        .host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "._-%".contains(c))
+        || req.host.is_empty()
+    {
         return Json(json!({ "ok": false, "error": "主机名只能包含字母、数字与 . _ - %" }));
     }
     if req.password.is_empty() {
@@ -449,7 +496,9 @@ pub async fn create_user(
     }
     let priv_sql = match privilege_sql(&req.privilege) {
         Some(p) => p,
-        None => return Json(json!({ "ok": false, "error": format!("未知权限档：{}", req.privilege) })),
+        None => {
+            return Json(json!({ "ok": false, "error": format!("未知权限档：{}", req.privilege) }))
+        }
     };
     let on = if req.database == "*" {
         "*.*".to_string()
@@ -462,15 +511,18 @@ pub async fn create_user(
     let u = sql_quote(&req.user);
     let h = sql_quote(&req.host);
     let p = sql_quote(&req.password);
-    let sql = format!(
-        "CREATE USER {u}@{h} IDENTIFIED BY {p}; GRANT {priv_sql} ON {on} TO {u}@{h}"
-    );
+    let sql = format!("CREATE USER {u}@{h} IDENTIFIED BY {p}; GRANT {priv_sql} ON {on} TO {u}@{h}");
     let st = state.clone();
     let res = blocking(move || run_sql(&st, &cred, &sql, None)).await;
     match res {
         Ok(_) => {
-            state.repair.log(format!("MySQL 新建用户 {}@{}（{}）成功", req.user, req.host, req.privilege));
-            Json(json!({ "ok": true, "message": format!("用户 {}@{} 创建并授权成功", req.user, req.host) }))
+            state.repair.log(format!(
+                "MySQL 新建用户 {}@{}（{}）成功",
+                req.user, req.host, req.privilege
+            ));
+            Json(
+                json!({ "ok": true, "message": format!("用户 {}@{} 创建并授权成功", req.user, req.host) }),
+            )
         }
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
@@ -500,12 +552,10 @@ pub async fn change_password(
         let mut cred = mysql_credential::load(&st.config_dir);
         cred.password = req.current.clone();
         // 1. 验证当前密码（SELECT 1 会在密码错误时失败）
-        run_sql(&st, &cred, "SELECT 1", None)
-            .map_err(|e| format!("当前密码验证失败：{e}"))?;
+        run_sql(&st, &cred, "SELECT 1", None).map_err(|e| format!("当前密码验证失败：{e}"))?;
         // 2. 改密（USER() 即当前登录用户，不写死 host）
         let alter = format!("ALTER USER USER() IDENTIFIED BY {}", sql_quote(&req.next));
-        run_sql(&st, &cred, &alter, None)
-            .map_err(|e| format!("ALTER USER 失败：{e}"))?;
+        run_sql(&st, &cred, &alter, None).map_err(|e| format!("ALTER USER 失败：{e}"))?;
         // 3. 更新托管凭据
         cred.password = req.next.clone();
         mysql_credential::save(&st.config_dir, &cred)?;
@@ -514,7 +564,9 @@ pub async fn change_password(
     .await;
     match res {
         Ok(()) => {
-            state.repair.log("MySQL root 密码修改成功，平台托管凭据已同步更新");
+            state
+                .repair
+                .log("MySQL root 密码修改成功，平台托管凭据已同步更新");
             Json(json!({ "ok": true, "message": "root 密码修改成功，平台已同步托管" }))
         }
         Err(e) => Json(json!({ "ok": false, "error": e })),
@@ -540,7 +592,10 @@ pub struct DbNameReq {
 }
 
 /// POST /api/mysql/create-db —— 建库（utf8mb4 默认字符集）。
-pub async fn create_db(State(state): State<Arc<AppState>>, Json(req): Json<DbNameReq>) -> Json<serde_json::Value> {
+pub async fn create_db(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DbNameReq>,
+) -> Json<serde_json::Value> {
     if !valid_ident(&req.name) {
         return Json(json!({ "ok": false, "error": "库名只能包含字母、数字、下划线、$" }));
     }
@@ -558,7 +613,10 @@ pub async fn create_db(State(state): State<Arc<AppState>>, Json(req): Json<DbNam
 }
 
 /// POST /api/mysql/drop-db —— 删库：先 mysqldump 自动备份整库，备份失败则中止。
-pub async fn drop_db(State(state): State<Arc<AppState>>, Json(req): Json<DbNameReq>) -> Json<serde_json::Value> {
+pub async fn drop_db(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DbNameReq>,
+) -> Json<serde_json::Value> {
     if !valid_ident(&req.name) {
         return Json(json!({ "ok": false, "error": "库名含非法字符" }));
     }
@@ -568,14 +626,24 @@ pub async fn drop_db(State(state): State<Arc<AppState>>, Json(req): Json<DbNameR
         let cred = mysql_credential::load(&st.config_dir);
         let backup = backup_database(&st, &cred, &name)
             .map_err(|e| format!("已中止删除（自动备份失败）：{e}"))?;
-        run_sql(&st, &cred, &format!("DROP DATABASE {}", quote_ident(&name)), None)?;
+        run_sql(
+            &st,
+            &cred,
+            &format!("DROP DATABASE {}", quote_ident(&name)),
+            None,
+        )?;
         Ok::<_, String>(backup)
     })
     .await;
     match res {
         Ok(backup) => {
-            state.repair.log(format!("MySQL 删库 {} 完成，已自动备份到 {}", req.name, backup));
-            Json(json!({ "ok": true, "message": format!("数据库 {} 已删除（删除前已备份：{}）", req.name, backup) }))
+            state.repair.log(format!(
+                "MySQL 删库 {} 完成，已自动备份到 {}",
+                req.name, backup
+            ));
+            Json(
+                json!({ "ok": true, "message": format!("数据库 {} 已删除（删除前已备份：{}）", req.name, backup) }),
+            )
         }
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
@@ -590,7 +658,10 @@ pub struct TableQuery {
 }
 
 /// GET /api/mysql/columns?db=&table= —— 表结构（information_schema.COLUMNS 全字段）。
-pub async fn columns(State(state): State<Arc<AppState>>, Query(q): Query<TableQuery>) -> Json<serde_json::Value> {
+pub async fn columns(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<TableQuery>,
+) -> Json<serde_json::Value> {
     if !valid_ident(&q.db) || !valid_ident(&q.table) {
         return Json(json!({ "ok": false, "error": "库/表名含非法字符" }));
     }
@@ -610,16 +681,25 @@ pub async fn columns(State(state): State<Arc<AppState>>, Query(q): Query<TableQu
 }
 
 /// GET /api/mysql/ddl?db=&table= —— 建表语句（SHOW CREATE TABLE）。
-pub async fn ddl(State(state): State<Arc<AppState>>, Query(q): Query<TableQuery>) -> Json<serde_json::Value> {
+pub async fn ddl(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<TableQuery>,
+) -> Json<serde_json::Value> {
     if !valid_ident(&q.db) || !valid_ident(&q.table) {
         return Json(json!({ "ok": false, "error": "库/表名含非法字符" }));
     }
     let cred = mysql_credential::load(&state.config_dir);
-    let sql = format!("SHOW CREATE TABLE {}.{}", quote_ident(&q.db), quote_ident(&q.table));
+    let sql = format!(
+        "SHOW CREATE TABLE {}.{}",
+        quote_ident(&q.db),
+        quote_ident(&q.table)
+    );
     let st = state.clone();
     let res = blocking(move || {
         run_sql(&st, &cred, &sql, None).map(|(_, rows)| {
-            rows.first().and_then(|r| r.get(1).cloned()).unwrap_or_default()
+            rows.first()
+                .and_then(|r| r.get(1).cloned())
+                .unwrap_or_default()
         })
     })
     .await;
@@ -661,7 +741,10 @@ fn page_size() -> u32 {
 
 /// GET /api/mysql/data —— 表数据分页浏览：LIKE 筛选 + 排序 + COUNT 总行数。
 /// 标识符全部过 valid_ident 白名单后反引号包裹；筛选值走 SQL 字符串转义。
-pub async fn data(State(state): State<Arc<AppState>>, Query(q): Query<DataQuery>) -> Json<serde_json::Value> {
+pub async fn data(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DataQuery>,
+) -> Json<serde_json::Value> {
     if !valid_ident(&q.db) || !valid_ident(&q.table) {
         return Json(json!({ "ok": false, "error": "库/表名含非法字符" }));
     }
@@ -682,7 +765,14 @@ pub async fn data(State(state): State<Arc<AppState>>, Query(q): Query<DataQuery>
     let st = state.clone();
     let res = blocking(move || {
         let cred = mysql_credential::load(&st.config_dir);
-        let where_sql = like_where(&st, &cred, &q.db, &q.table, q.col.as_deref(), q.kw.as_deref().unwrap_or(""))?;
+        let where_sql = like_where(
+            &st,
+            &cred,
+            &q.db,
+            &q.table,
+            q.col.as_deref(),
+            q.kw.as_deref().unwrap_or(""),
+        )?;
         let order_sql = q
             .order
             .as_deref()
@@ -694,18 +784,26 @@ pub async fn data(State(state): State<Arc<AppState>>, Query(q): Query<DataQuery>
                 format!(" ORDER BY {} {dir}", quote_ident(o))
             })
             .unwrap_or_default();
-        let total = run_sql(&st, &cred, &format!("SELECT COUNT(*) FROM {table_ref}{where_sql}"), None)?
-            .1
-            .first()
-            .and_then(|r| r.first().and_then(|v| v.parse::<u64>().ok()))
-            .unwrap_or(0);
+        let total = run_sql(
+            &st,
+            &cred,
+            &format!("SELECT COUNT(*) FROM {table_ref}{where_sql}"),
+            None,
+        )?
+        .1
+        .first()
+        .and_then(|r| r.first().and_then(|v| v.parse::<u64>().ok()))
+        .unwrap_or(0);
         let offset = (q.page - 1) * q.size;
         // run_sql 首个元组元素就是 -B 输出的列名行；此前误取 LIMIT 0 查询的
         // 行结果（恒为空）导致表头永远渲染不出来
         let (columns, rows) = run_sql(
             &st,
             &cred,
-            &format!("SELECT * FROM {table_ref}{where_sql}{order_sql} LIMIT {offset},{}", q.size),
+            &format!(
+                "SELECT * FROM {table_ref}{where_sql}{order_sql} LIMIT {offset},{}",
+                q.size
+            ),
             None,
         )?;
         Ok::<_, String>((columns, rows, total))
@@ -730,7 +828,10 @@ pub struct TableActionReq {
 
 /// POST /api/mysql/table-action —— 表维护：optimize/analyze 免备份；
 /// truncate/drop 属删除类，先 mysqldump 自动备份（备份失败中止）。
-pub async fn table_action(State(state): State<Arc<AppState>>, Json(req): Json<TableActionReq>) -> Json<serde_json::Value> {
+pub async fn table_action(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TableActionReq>,
+) -> Json<serde_json::Value> {
     if !valid_ident(&req.db) || !valid_ident(&req.table) {
         return Json(json!({ "ok": false, "error": "库/表名含非法字符" }));
     }
@@ -749,7 +850,10 @@ pub async fn table_action(State(state): State<Arc<AppState>>, Json(req): Json<Ta
     let res = blocking(move || {
         let cred = mysql_credential::load(&st.config_dir);
         let backup = if destructive {
-            Some(backup_database(&st, &cred, &db).map_err(|e| format!("已中止操作（自动备份失败）：{e}"))?)
+            Some(
+                backup_database(&st, &cred, &db)
+                    .map_err(|e| format!("已中止操作（自动备份失败）：{e}"))?,
+            )
         } else {
             None
         };
@@ -803,7 +907,10 @@ pub struct KillReq {
 }
 
 /// POST /api/mysql/kill —— 终止一个会话（KILL {id}，id 为数字天然安全）。
-pub async fn kill(State(state): State<Arc<AppState>>, Json(req): Json<KillReq>) -> Json<serde_json::Value> {
+pub async fn kill(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<KillReq>,
+) -> Json<serde_json::Value> {
     let cred = mysql_credential::load(&state.config_dir);
     let st = state.clone();
     let res = blocking(move || run_sql(&st, &cred, &format!("KILL {}", req.id), None)).await;
@@ -820,7 +927,10 @@ pub struct DropUserReq {
 }
 
 /// POST /api/mysql/drop-user —— 删除用户（撤销其全部授权）。
-pub async fn drop_user(State(state): State<Arc<AppState>>, Json(req): Json<DropUserReq>) -> Json<serde_json::Value> {
+pub async fn drop_user(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DropUserReq>,
+) -> Json<serde_json::Value> {
     if !valid_ident(&req.user) {
         return Json(json!({ "ok": false, "error": "用户名含非法字符" }));
     }
@@ -828,12 +938,18 @@ pub async fn drop_user(State(state): State<Arc<AppState>>, Json(req): Json<DropU
         return Json(json!({ "ok": false, "error": "主机名含非法字符" }));
     }
     let cred = mysql_credential::load(&state.config_dir);
-    let sql = format!("DROP USER {}@{}", sql_quote(&req.user), sql_quote(&req.host));
+    let sql = format!(
+        "DROP USER {}@{}",
+        sql_quote(&req.user),
+        sql_quote(&req.host)
+    );
     let st = state.clone();
     let res = blocking(move || run_sql(&st, &cred, &sql, None)).await;
     match res {
         Ok(_) => {
-            state.repair.log(format!("MySQL 用户 {}@{} 已删除", req.user, req.host));
+            state
+                .repair
+                .log(format!("MySQL 用户 {}@{} 已删除", req.user, req.host));
             Json(json!({ "ok": true, "message": format!("用户 {}@{} 已删除", req.user, req.host) }))
         }
         Err(e) => Json(json!({ "ok": false, "error": e })),
@@ -848,7 +964,10 @@ pub struct UserPasswordReq {
 }
 
 /// POST /api/mysql/user-password —— 修改业务用户密码（root 操作，不需要旧密码）。
-pub async fn user_password(State(state): State<Arc<AppState>>, Json(req): Json<UserPasswordReq>) -> Json<serde_json::Value> {
+pub async fn user_password(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UserPasswordReq>,
+) -> Json<serde_json::Value> {
     if !valid_ident(&req.user) {
         return Json(json!({ "ok": false, "error": "用户名含非法字符" }));
     }
@@ -869,8 +988,12 @@ pub async fn user_password(State(state): State<Arc<AppState>>, Json(req): Json<U
     let res = blocking(move || run_sql(&st, &cred, &sql, None)).await;
     match res {
         Ok(_) => {
-            state.repair.log(format!("MySQL 用户 {}@{} 密码已修改", req.user, req.host));
-            Json(json!({ "ok": true, "message": format!("用户 {}@{} 密码修改成功", req.user, req.host) }))
+            state
+                .repair
+                .log(format!("MySQL 用户 {}@{} 密码已修改", req.user, req.host));
+            Json(
+                json!({ "ok": true, "message": format!("用户 {}@{} 密码修改成功", req.user, req.host) }),
+            )
         }
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
@@ -934,8 +1057,14 @@ const MANAGED_VARIABLES: &[(&str, bool)] = &[
 
 /// GET /api/mysql/variables —— 常用参数当前值（SHOW VARIABLES 白名单内）。
 pub async fn variables(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let names: Vec<String> = MANAGED_VARIABLES.iter().map(|(n, _)| sql_quote(n)).collect();
-    let sql = format!("SHOW VARIABLES WHERE Variable_name IN ({})", names.join(", "));
+    let names: Vec<String> = MANAGED_VARIABLES
+        .iter()
+        .map(|(n, _)| sql_quote(n))
+        .collect();
+    let sql = format!(
+        "SHOW VARIABLES WHERE Variable_name IN ({})",
+        names.join(", ")
+    );
     let cred = mysql_credential::load(&state.config_dir);
     let st = state.clone();
     let res = blocking(move || run_sql(&st, &cred, &sql, None)).await;
@@ -959,9 +1088,14 @@ pub struct SetVariableReq {
 
 /// POST /api/mysql/set-variable —— 动态调整常用参数（SET GLOBAL，运行时生效）。
 /// 仅白名单内的变量可设置；数字类校验纯数字。重启后恢复 my.ini 配置值。
-pub async fn set_variable(State(state): State<Arc<AppState>>, Json(req): Json<SetVariableReq>) -> Json<serde_json::Value> {
+pub async fn set_variable(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SetVariableReq>,
+) -> Json<serde_json::Value> {
     let Some((_, is_numeric)) = MANAGED_VARIABLES.iter().find(|(n, _)| *n == req.name) else {
-        return Json(json!({ "ok": false, "error": format!("不支持修改参数：{}（仅支持平台白名单内的常用参数）", req.name) }));
+        return Json(
+            json!({ "ok": false, "error": format!("不支持修改参数：{}（仅支持平台白名单内的常用参数）", req.name) }),
+        );
     };
     let value = req.value.trim().to_string();
     if value.is_empty() {
@@ -974,15 +1108,24 @@ pub async fn set_variable(State(state): State<Arc<AppState>>, Json(req): Json<Se
         return Json(json!({ "ok": false, "error": "参数值含非法字符" }));
     }
     let cred = mysql_credential::load(&state.config_dir);
-    let lit = if *is_numeric { value.clone() } else { sql_quote(&value) };
+    let lit = if *is_numeric {
+        value.clone()
+    } else {
+        sql_quote(&value)
+    };
     let sql = format!("SET GLOBAL {} = {}", quote_ident(&req.name), lit);
     let st = state.clone();
     let name = req.name.clone();
     let res = blocking(move || run_sql(&st, &cred, &sql, None)).await;
     match res {
         Ok(_) => {
-            state.repair.log(format!("MySQL 参数 {} 已动态调整为 {}（重启后恢复 my.ini 配置值）", name, value));
-            Json(json!({ "ok": true, "message": format!("{} 已调整为 {}（运行时生效；重启后恢复 my.ini 配置值）", name, value) }))
+            state.repair.log(format!(
+                "MySQL 参数 {} 已动态调整为 {}（重启后恢复 my.ini 配置值）",
+                name, value
+            ));
+            Json(
+                json!({ "ok": true, "message": format!("{} 已调整为 {}（运行时生效；重启后恢复 my.ini 配置值）", name, value) }),
+            )
         }
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
@@ -1015,7 +1158,14 @@ pub async fn test_connection(
         Err(e) => return Json(json!({ "ok": false, "error": e })),
     };
     let res = blocking(move || {
-        run_sql_with(&client, req.port, req.user.trim(), &req.password, "SELECT VERSION()", None)
+        run_sql_with(
+            &client,
+            req.port,
+            req.user.trim(),
+            &req.password,
+            "SELECT VERSION()",
+            None,
+        )
     })
     .await;
     match res {
@@ -1098,7 +1248,9 @@ pub async fn save_config_file(
     // 基本合法性：至少要有 [mysqld] 段（覆盖 [mysqld] 与 [mysqld-8.0] 写法），
     // 防止误粘贴无关内容导致服务起不来
     if !content.contains("[mysqld") {
-        return Json(json!({ "ok": false, "error": "内容缺少 [mysqld] 段，疑似不是 MySQL 配置文件，已拒绝保存" }));
+        return Json(
+            json!({ "ok": false, "error": "内容缺少 [mysqld] 段，疑似不是 MySQL 配置文件，已拒绝保存" }),
+        );
     }
     let dir = registry_install_dir(&state, "mysql");
     let res: Result<String, String> = blocking(move || {
@@ -1115,7 +1267,9 @@ pub async fn save_config_file(
     .await;
     match res {
         Ok(backup) => {
-            state.repair.log("MySQL my.ini 已修改（已自动备份），重启服务后生效");
+            state
+                .repair
+                .log("MySQL my.ini 已修改（已自动备份），重启服务后生效");
             Json(json!({
                 "ok": true,
                 "message": format!("已保存，原文件备份为 {backup}。重启 MySQL 服务后生效"),
@@ -1140,9 +1294,13 @@ fn grant_targets(rows: &[Vec<String>]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for r in rows {
         let Some(line) = r.first() else { continue };
-        let Some(on_idx) = line.find(" ON ") else { continue };
+        let Some(on_idx) = line.find(" ON ") else {
+            continue;
+        };
         let after = &line[on_idx + 4..];
-        let Some(to_idx) = after.find(" TO ") else { continue };
+        let Some(to_idx) = after.find(" TO ") else {
+            continue;
+        };
         let privs = line[5..on_idx].trim();
         let target = after[..to_idx].trim().to_string();
         if target.is_empty() || privs.is_empty() || privs == "USAGE" || privs.contains("PROXY") {
@@ -1164,12 +1322,19 @@ pub async fn user_grants(
     if !valid_name(&req.user) {
         return Json(json!({ "ok": false, "error": "用户名只能包含字母、数字、下划线、连字符" }));
     }
-    if !req.host.chars().all(|c| c.is_ascii_alphanumeric() || "._-%".contains(c)) || req.host.is_empty() {
+    if !req
+        .host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "._-%".contains(c))
+        || req.host.is_empty()
+    {
         return Json(json!({ "ok": false, "error": "主机名只能包含字母、数字与 . _ - %" }));
     }
     let priv_sql = match privilege_sql(&req.privilege) {
         Some(p) => p,
-        None => return Json(json!({ "ok": false, "error": format!("未知权限档：{}", req.privilege) })),
+        None => {
+            return Json(json!({ "ok": false, "error": format!("未知权限档：{}", req.privilege) }))
+        }
     };
     let on = if req.database == "*" {
         "*.*".to_string()
@@ -1187,7 +1352,11 @@ pub async fn user_grants(
         let (_, rows) = run_sql(
             &st,
             &cred,
-            &format!("SHOW GRANTS FOR {}@{}", sql_quote(&req.user), sql_quote(&req.host)),
+            &format!(
+                "SHOW GRANTS FOR {}@{}",
+                sql_quote(&req.user),
+                sql_quote(&req.host)
+            ),
             None,
         )?;
         let mut stmts: Vec<String> = grant_targets(&rows)
@@ -1216,7 +1385,9 @@ pub async fn user_grants(
                 "rw" => "读写",
                 _ => "全部权限",
             };
-            state.repair.log(format!("MySQL 用户 {user}@{host} 权限已调整为 {label}"));
+            state
+                .repair
+                .log(format!("MySQL 用户 {user}@{host} 权限已调整为 {label}"));
             Json(json!({
                 "ok": true,
                 "message": format!("用户 {user}@{host} 权限已调整为「{label}」（范围 {on_msg}），密码保持不变"),
@@ -1343,9 +1514,10 @@ pub async fn backup_now(
     .await;
     match res {
         Ok((file, size, n)) => {
-            state
-                .repair
-                .log(format!("MySQL 备份完成：{file}（{} KB，{n} 个业务库）", size / 1024));
+            state.repair.log(format!(
+                "MySQL 备份完成：{file}（{} KB，{n} 个业务库）",
+                size / 1024
+            ));
             Json(json!({
                 "ok": true,
                 "file": file,
@@ -1410,9 +1582,7 @@ pub async fn restore(
     let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
     match path.canonicalize() {
         Ok(p) if p.starts_with(&dir_canon) && p.is_file() => {}
-        _ => {
-            return Json(json!({ "ok": false, "error": "备份文件不存在或已移出备份目录" }))
-        }
+        _ => return Json(json!({ "ok": false, "error": "备份文件不存在或已移出备份目录" })),
     }
     let cred = mysql_credential::load(&state.config_dir);
     let st = state.clone();
@@ -1436,7 +1606,9 @@ pub async fn restore(
             cmd.arg(format!("-p{}", cred.password));
         }
         cmd.stdin(std::process::Stdio::from(f));
-        let out = cmd.output().map_err(|e| format!("无法启动 mysql 客户端：{e}"))?;
+        let out = cmd
+            .output()
+            .map_err(|e| format!("无法启动 mysql 客户端：{e}"))?;
         if !out.status.success() {
             let tail = stderr_error_tail(&String::from_utf8_lossy(&out.stderr));
             return Err(format!("恢复失败：{tail}"));
@@ -1447,7 +1619,9 @@ pub async fn restore(
     match res {
         Ok(()) => {
             state.repair.log(format!("MySQL 已从备份恢复：{file}"));
-            Json(json!({ "ok": true, "message": format!("已从 {file} 恢复完成（同名表数据已被覆盖）") }))
+            Json(
+                json!({ "ok": true, "message": format!("已从 {file} 恢复完成（同名表数据已被覆盖）") }),
+            )
         }
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
@@ -1498,14 +1672,28 @@ pub async fn export_csv(
             &cred,
             &req.db,
             &req.table,
-            if req.col.is_empty() { None } else { Some(&req.col) },
+            if req.col.is_empty() {
+                None
+            } else {
+                Some(&req.col)
+            },
             &req.kw,
         )?;
         let table_ref = format!("{}.{}", quote_ident(&req.db), quote_ident(&req.table));
-        let (columns, rows) =
-            run_sql(&st, &cred, &format!("SELECT * FROM {table_ref}{where_sql}"), None)?;
+        let (columns, rows) = run_sql(
+            &st,
+            &cred,
+            &format!("SELECT * FROM {table_ref}{where_sql}"),
+            None,
+        )?;
         let mut buf = String::from("\u{feff}");
-        buf.push_str(&columns.iter().map(|c| csv_field(c)).collect::<Vec<_>>().join(","));
+        buf.push_str(
+            &columns
+                .iter()
+                .map(|c| csv_field(c))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
         buf.push('\n');
         for r in &rows {
             buf.push_str(&r.iter().map(|v| csv_field(v)).collect::<Vec<_>>().join(","));

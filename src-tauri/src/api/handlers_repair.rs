@@ -98,7 +98,11 @@ pub async fn start_generic_repair(
     let dir = state.app_settings.lock().unwrap().resource_dir.clone();
     let dir_for_edge = dir.clone();
     // 调度日志展示用（dir 随后移进阻塞闭包）
-    let dir_display = if dir.is_empty() { "(未配置)".to_string() } else { dir.clone() };
+    let dir_display = if dir.is_empty() {
+        "(未配置)".to_string()
+    } else {
+        dir.clone()
+    };
     let (zip, msi, jar, exe) = if dir.is_empty() {
         (None, None, None, None)
     } else {
@@ -119,7 +123,10 @@ pub async fn start_generic_repair(
     // - dfy-backend → jar 拷贝管线（单独分支）
     // - dfy-spatial → NSIS EXE 静默安装管线（bundle 只出 .exe 不出 .msi）
     // - 其他 → msi 静默安装管线
-    let zip_capable = matches!(target, "mysql" | "java" | "nginx" | "dfy-ui" | "edge-conductor" | "gateway-console");
+    let zip_capable = matches!(
+        target,
+        "mysql" | "java" | "nginx" | "dfy-ui" | "edge-conductor" | "gateway-console"
+    );
     let jar_capable = target == "dfy-backend";
 
     let started = if jar_capable && jar.is_some() {
@@ -196,13 +203,6 @@ pub async fn start_generic_repair(
         crate::ops::env_repair::start_resource_install(
             target,
             f.path,
-            state.env_cache.clone(),
-            state.repair.clone(),
-        )
-    } else if target == "java" && zip.is_none() && msi.is_none() {
-        // 无本地包的 java 在线兜底（免安装版 zip；expected 按注册表最低声明 8）
-        crate::ops::env_repair::start_jdk_install(
-            crate::ops::env_repair::JDK_DEFAULT_MAJOR,
             state.env_cache.clone(),
             state.repair.clone(),
         )
@@ -366,8 +366,15 @@ pub fn find_main_exe(dir: &str) -> Option<std::path::PathBuf> {
         let mut others: Vec<std::path::PathBuf> = Vec::new();
         for e in rd.flatten() {
             let p = e.path();
-            if p.extension().map(|x| x.eq_ignore_ascii_case("exe")).unwrap_or(false) {
-                let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            if p.extension()
+                .map(|x| x.eq_ignore_ascii_case("exe"))
+                .unwrap_or(false)
+            {
+                let name = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase();
                 if name.contains("uninstall") || name.contains("卸载") {
                     continue;
                 }
@@ -445,7 +452,10 @@ pub(crate) fn port_holder(port: u16) -> Option<(u32, String)> {
     for line in text.lines() {
         // 形如  TCP    0.0.0.0:80    0.0.0.0:0    LISTENING    1234
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 5 && cols[3].eq_ignore_ascii_case("LISTENING") && cols[1].ends_with(&needle) {
+        if cols.len() >= 5
+            && cols[3].eq_ignore_ascii_case("LISTENING")
+            && cols[1].ends_with(&needle)
+        {
             if let Ok(p) = cols[4].parse::<u32>() {
                 pid = Some(p);
                 break;
@@ -552,8 +562,10 @@ pub(crate) async fn probe_target(state: &AppState, target: &str) -> (bool, bool,
                 // 桌面应用没有固定端口，端口探测在这里无意义
                 let names = d.process_names.clone();
                 let running = blocking(move || crate::ops::appdetect::is_app_running(&names)).await;
-                let installed =
-                    blocking(move || crate::ops::appdetect::is_installed(&d.product_names, &exe_names)).await;
+                let installed = blocking(move || {
+                    crate::ops::appdetect::is_installed(&d.product_names, &exe_names)
+                })
+                .await;
                 (installed, running)
             }
             None => (false, false),
@@ -562,7 +574,10 @@ pub(crate) async fn probe_target(state: &AppState, target: &str) -> (bool, bool,
     }
     let install_dir = registry_install_dir(state, target);
     // dfy-backend/dfy-ui/nginx/edge-conductor/gateway-console 都不注册 Windows 服务：按 install_dir + 关键文件判定
-    if matches!(target, "dfy-backend" | "dfy-ui" | "nginx" | "edge-conductor" | "greptime" | "gateway-console") {
+    if matches!(
+        target,
+        "dfy-backend" | "dfy-ui" | "nginx" | "edge-conductor" | "greptime" | "gateway-console"
+    ) {
         let install_dir = install_dir.clone();
         let key_filename: String = match target {
             "nginx" => "nginx.exe".into(),
@@ -757,12 +772,18 @@ fn nginx_signal_stop(install_dir: &str) {
         .output();
     crate::debug_log::entry(
         crate::ops::process::PROC_SCOPE,
-        if stop.as_ref().map(|o| o.status.success()).unwrap_or(false) { "INFO" } else { "WARN" },
+        if stop.as_ref().map(|o| o.status.success()).unwrap_or(false) {
+            "INFO"
+        } else {
+            "WARN"
+        },
         "stop",
         "nginx_signal",
         &format!(
             "nginx -s stop 退出码：{}（pid 文件失效时报错属预期）",
-            stop.as_ref().map(|o| o.status.code().unwrap_or(-1)).unwrap_or(-1)
+            stop.as_ref()
+                .map(|o| o.status.code().unwrap_or(-1))
+                .unwrap_or(-1)
         ),
     );
 }
@@ -802,13 +823,21 @@ fn force_stop_nginx() {
         .output();
     crate::debug_log::entry(
         crate::ops::process::PROC_SCOPE,
-        if out.as_ref().map(|o| o.status.success()).unwrap_or(false) { "INFO" } else { "WARN" },
+        if out.as_ref().map(|o| o.status.success()).unwrap_or(false) {
+            "INFO"
+        } else {
+            "WARN"
+        },
         "stop",
         "nginx_killall",
         &format!(
             "taskkill /IM nginx.exe 兜底：{}",
             out.as_ref()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().chars().take(80).collect::<String>())
+                .map(|o| String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .chars()
+                    .take(80)
+                    .collect::<String>())
                 .unwrap_or_else(|e| format!("调用失败：{e}"))
         ),
     );
@@ -842,7 +871,9 @@ pub async fn service_action(
     // 用户点「启动」当场就能看到失败原因，而不是永远显示「已停止」。
     if req.target == "nginx" {
         if !matches!(req.action.as_str(), "start" | "stop") {
-            return Json(serde_json::json!({ "ok": false, "error": format!("未知操作：{}", req.action) }));
+            return Json(
+                serde_json::json!({ "ok": false, "error": format!("未知操作：{}", req.action) }),
+            );
         }
         // 操作入口：action + 操作前运行态（区分「重复启动」「停止本就没跑」等场景）
         let running_before = blocking(|| image_running("nginx.exe")).await;
@@ -854,23 +885,29 @@ pub async fn service_action(
             &format!(
                 "target=nginx action={} 操作前={}（进程管理器通道）",
                 req.action,
-                if running_before { "运行中" } else { "已停止" }
+                if running_before {
+                    "运行中"
+                } else {
+                    "已停止"
+                }
             ),
         );
-        // 启动前置：80 端口占用检测（nginx bind 失败的头号原因）。
+        // 启动前置：监听端口占用检测（nginx bind 失败的头号原因）。
+        // 端口跟随 conf 实际 listen（安装期可能已因 80 被保留区间占用自动换端口）。
         // 直接指出占用者（PID + 进程名），用户立刻知道改端口还是停程序。
         if req.action == "start" {
-            if let Some((pid, who)) = blocking(|| port_holder(80)).await {
+            let listen_port = crate::ops::nginx_config::site_port();
+            if let Some((pid, who)) = blocking(move || port_holder(listen_port)).await {
                 crate::debug_log::entry(
                     crate::ops::process::PROC_SCOPE,
                     "ERROR",
                     "service_action",
                     "start_blocked",
-                    &format!("target=nginx 80 端口被 PID {pid} ({who}) 占用"),
+                    &format!("target=nginx {listen_port} 端口被 PID {pid} ({who}) 占用"),
                 );
                 return Json(serde_json::json!({
                     "ok": false,
-                    "error": format!("80 端口已被 PID {pid}（{who}）占用，Nginx 无法监听。请停止占用程序，或在「配置中心」把监听端口改为其他值后重试。")
+                    "error": format!("{listen_port} 端口已被 PID {pid}（{who}）占用，Nginx 无法监听。请停止占用程序，或在「配置中心」把监听端口改为其他值后重试。")
                 }));
             }
         }
@@ -879,9 +916,12 @@ pub async fn service_action(
         let nginx_dir = registry_install_dir(&state, "nginx");
         let fixed = blocking(move || {
             let conf = format!("{}/conf/nginx.conf", nginx_dir.trim_end_matches('/'));
-            let text = std::fs::read_to_string(&conf)
-                .map_err(|e| format!("读取 {} 失败：{e}", conf))?;
-            let fixed = crate::ops::nginx_config::sanitize_pid(&text, std::path::Path::new(nginx_dir.trim_end_matches('/')));
+            let text =
+                std::fs::read_to_string(&conf).map_err(|e| format!("读取 {} 失败：{e}", conf))?;
+            let fixed = crate::ops::nginx_config::sanitize_pid(
+                &text,
+                std::path::Path::new(nginx_dir.trim_end_matches('/')),
+            );
             if fixed == text {
                 return Ok(false);
             }
@@ -899,7 +939,9 @@ pub async fn service_action(
                     "conf_repaired",
                     "target=nginx 启动前修复了历史模板的 pid 指令位置（原 conf 会 [emerg] 拒载）",
                 );
-                state.repair.log("已自动修复 nginx.conf 的 pid 指令位置（历史模板缺陷）");
+                state
+                    .repair
+                    .log("已自动修复 nginx.conf 的 pid 指令位置（历史模板缺陷）");
             }
             Err(e) => {
                 crate::debug_log::entry(
@@ -912,7 +954,11 @@ pub async fn service_action(
             }
             _ => {}
         }
-        let action_label = if req.action == "start" { "启动" } else { "停止" };
+        let action_label = if req.action == "start" {
+            "启动"
+        } else {
+            "停止"
+        };
         let verb = req.action.clone();
         let st = state.clone();
         let tgt = req.target.clone();
@@ -935,7 +981,9 @@ pub async fn service_action(
                 results
                     .iter()
                     .find(|r| !r.ok)
-                    .map(|r| Err::<(), String>(r.error.clone().unwrap_or_else(|| "启动失败".into())))
+                    .map(|r| {
+                        Err::<(), String>(r.error.clone().unwrap_or_else(|| "启动失败".into()))
+                    })
                     .unwrap_or(Ok(()))
             } else {
                 // 停止三段式：优雅信号（覆盖句柄树外的实例）→ 句柄树 taskkill
@@ -980,7 +1028,11 @@ pub async fn service_action(
         let install_dir = registry_install_dir(&state, "nginx");
         crate::debug_log::entry(
             crate::ops::process::PROC_SCOPE,
-            if running || req.action == "stop" { "INFO" } else { "ERROR" },
+            if running || req.action == "stop" {
+                "INFO"
+            } else {
+                "ERROR"
+            },
             "service_action",
             &req.action,
             &format!(
@@ -991,7 +1043,10 @@ pub async fn service_action(
         if req.action == "start" && !running {
             // 进程秒退：把 spawn 日志尾部带回给前端（nginx bind 失败等原因就在这）
             let tail = blocking(move || {
-                spawn_log_tail(&format!("{}/logs/platform-spawn.log", install_dir.trim_end_matches('/')))
+                spawn_log_tail(&format!(
+                    "{}/logs/platform-spawn.log",
+                    install_dir.trim_end_matches('/')
+                ))
             })
             .await;
             crate::ops_events::record(
@@ -1006,7 +1061,10 @@ pub async fn service_action(
                 "ERROR",
                 "service_action",
                 "start_failed_detail",
-                &format!("target=nginx platform-spawn.log 尾部：{tail} 耗时={:?}", t0.elapsed()),
+                &format!(
+                    "target=nginx platform-spawn.log 尾部：{tail} 耗时={:?}",
+                    t0.elapsed()
+                ),
             );
             return Json(serde_json::json!({
                 "ok": false,
@@ -1036,7 +1094,11 @@ pub async fn service_action(
                 "error": "停止命令已执行，但仍有 nginx.exe 进程残留（可能是非平台拉起的实例），请到任务管理器确认"
             }));
         }
-        let msg = if req.action == "start" { "Nginx 已启动" } else { "Nginx 已停止" };
+        let msg = if req.action == "start" {
+            "Nginx 已启动"
+        } else {
+            "Nginx 已停止"
+        };
         // 启动关联提示：反代目标（DFY 后端 48085）不可达时，用户打开页面只会看到 502，
         // 不提示就会误判「nginx 挂了」。这里探测并追加说明。
         let mut final_msg = msg.to_string();
@@ -1060,7 +1122,10 @@ pub async fn service_action(
             "nginx",
             &req.action,
             true,
-            &format!("手动{action_label}成功（80 端口监听状态：{running}）"),
+            &format!(
+                "手动{action_label}成功（{} 端口监听状态：{running}）",
+                crate::ops::nginx_config::site_port()
+            ),
         );
         return Json(serde_json::json!({ "ok": true, "running": running, "message": final_msg }));
     }
@@ -1069,7 +1134,9 @@ pub async fn service_action(
     // 不注册 Windows 服务，启停全走平台进程管理器；停止按句柄树 + 端口兜底强杀。
     if req.target == "edge-conductor" {
         if !matches!(req.action.as_str(), "start" | "stop") {
-            return Json(serde_json::json!({ "ok": false, "error": format!("未知操作：{}", req.action) }));
+            return Json(
+                serde_json::json!({ "ok": false, "error": format!("未知操作：{}", req.action) }),
+            );
         }
         let running_before = blocking(|| image_running("edgecd-daemon.exe")).await;
         crate::debug_log::entry(
@@ -1080,16 +1147,27 @@ pub async fn service_action(
             &format!(
                 "target=edge-conductor action={} 操作前={}（进程管理器通道）",
                 req.action,
-                if running_before { "运行中" } else { "已停止" }
+                if running_before {
+                    "运行中"
+                } else {
+                    "已停止"
+                }
             ),
         );
-        let action_label = if req.action == "start" { "启动" } else { "停止" };
+        let action_label = if req.action == "start" {
+            "启动"
+        } else {
+            "停止"
+        };
         let verb = req.action.clone();
         let st = state.clone();
         let res = blocking(move || {
             if verb == "start" {
-                let results =
-                    crate::ops::orchestrator::start_with_deps(&st.procs, &st.registry, "edge-conductor");
+                let results = crate::ops::orchestrator::start_with_deps(
+                    &st.procs,
+                    &st.registry,
+                    "edge-conductor",
+                );
                 crate::debug_log::entry(
                     crate::ops::process::PROC_SCOPE,
                     "INFO",
@@ -1104,7 +1182,9 @@ pub async fn service_action(
                 results
                     .iter()
                     .find(|r| !r.ok)
-                    .map(|r| Err::<(), String>(r.error.clone().unwrap_or_else(|| "启动失败".into())))
+                    .map(|r| {
+                        Err::<(), String>(r.error.clone().unwrap_or_else(|| "启动失败".into()))
+                    })
                     .unwrap_or(Ok(()))
             } else {
                 // 停止兜底：句柄树 taskkill（平台拉起的守护进程）→ 无句柄时按
@@ -1140,7 +1220,11 @@ pub async fn service_action(
         let install_dir = registry_install_dir(&state, "edge-conductor");
         crate::debug_log::entry(
             crate::ops::process::PROC_SCOPE,
-            if running || req.action == "stop" { "INFO" } else { "ERROR" },
+            if running || req.action == "stop" {
+                "INFO"
+            } else {
+                "ERROR"
+            },
             "service_action",
             &req.action,
             &format!(
@@ -1151,7 +1235,8 @@ pub async fn service_action(
         if req.action == "start" && !running {
             // 进程秒退：把 spawn 日志尾部带回给前端（config.toml 缺失/端口占用就在这）
             let dir = install_dir.trim_end_matches('/').to_string();
-            let tail = blocking(move || spawn_log_tail(&format!("{dir}/logs/platform-spawn.log"))).await;
+            let tail =
+                blocking(move || spawn_log_tail(&format!("{dir}/logs/platform-spawn.log"))).await;
             crate::ops_events::record(
                 "user",
                 "edge-conductor",
@@ -1180,7 +1265,11 @@ pub async fn service_action(
                 "error": "停止命令已执行，但仍有 edgecd-daemon.exe 进程残留（可能是非平台拉起的实例），请到任务管理器确认"
             }));
         }
-        let msg = if req.action == "start" { "边缘计算已启动" } else { "边缘计算已停止" };
+        let msg = if req.action == "start" {
+            "边缘计算已启动"
+        } else {
+            "边缘计算已停止"
+        };
         crate::ops_events::record(
             "user",
             "edge-conductor",
@@ -1197,7 +1286,9 @@ pub async fn service_action(
     //（绝不能按 4200 杀进程——那是 nginx worker，杀了会连带打断 dfy-ui 反代）。
     if req.target == "gateway-console" {
         if !matches!(req.action.as_str(), "start" | "stop") {
-            return Json(serde_json::json!({ "ok": false, "error": format!("未知操作：{}", req.action) }));
+            return Json(
+                serde_json::json!({ "ok": false, "error": format!("未知操作：{}", req.action) }),
+            );
         }
         let running_before = blocking(|| port_holder(4200).is_some()).await;
         crate::debug_log::entry(
@@ -1337,7 +1428,9 @@ pub async fn service_action(
     // 「到服务运维启动」但该面板没有启停按钮，用户无从下手。
     if req.target == "dfy-backend" {
         if !matches!(req.action.as_str(), "start" | "stop") {
-            return Json(serde_json::json!({ "ok": false, "error": format!("未知操作：{}", req.action) }));
+            return Json(
+                serde_json::json!({ "ok": false, "error": format!("未知操作：{}", req.action) }),
+            );
         }
         let running_before = blocking(|| port_holder(48085)).await.is_some();
         crate::debug_log::entry(
@@ -1348,10 +1441,18 @@ pub async fn service_action(
             &format!(
                 "target=dfy-backend action={} 操作前={}（进程管理器通道）",
                 req.action,
-                if running_before { "运行中" } else { "已停止" }
+                if running_before {
+                    "运行中"
+                } else {
+                    "已停止"
+                }
             ),
         );
-        let action_label = if req.action == "start" { "启动" } else { "停止" };
+        let action_label = if req.action == "start" {
+            "启动"
+        } else {
+            "停止"
+        };
         let verb = req.action.clone();
         let st = state.clone();
         let res = blocking(move || {
@@ -1456,7 +1557,9 @@ pub async fn service_action(
                 }
             } else if !boot_tail.trim().is_empty() {
                 // 启动日志逐条写入任务日志（时间线视图），响应只留结论
-                state.repair.log(format!("DFY 后端启动未就绪——启动日志（{log_path}）末尾："));
+                state
+                    .repair
+                    .log(format!("DFY 后端启动未就绪——启动日志（{log_path}）末尾："));
                 for l in boot_tail.lines() {
                     state.repair.log(l.to_string());
                 }
@@ -1474,7 +1577,8 @@ pub async fn service_action(
                 })
                 .await;
                 if spawn_tail.is_empty() {
-                    "DFY 后端启动命令已下发（Spring Boot 首次启动约 10~30 秒，请稍后刷新状态确认）".to_string()
+                    "DFY 后端启动命令已下发（Spring Boot 首次启动约 10~30 秒，请稍后刷新状态确认）"
+                        .to_string()
                 } else {
                     state.repair.log("DFY 后端启动未就绪，进程输出末尾：");
                     for l in spawn_tail {
@@ -1484,7 +1588,8 @@ pub async fn service_action(
                 }
             }
         } else if up {
-            "停止命令已执行，但 48085 仍被监听——可能有非平台拉起的 Java 进程，请到任务管理器确认".to_string()
+            "停止命令已执行，但 48085 仍被监听——可能有非平台拉起的 Java 进程，请到任务管理器确认"
+                .to_string()
         } else {
             "DFY 后端已停止".to_string()
         };
@@ -1493,7 +1598,12 @@ pub async fn service_action(
             "INFO",
             "service_action",
             "done",
-            &format!("target=dfy-backend action={} 复核 48085={} 耗时={:?}", req.action, up, t0.elapsed()),
+            &format!(
+                "target=dfy-backend action={} 复核 48085={} 耗时={:?}",
+                req.action,
+                up,
+                t0.elapsed()
+            ),
         );
         // 启动未就绪 → 30 秒后回看一次：Spring Boot 到底起来没有，给日志一个
         // 最终结论（start_confirm）。没有这个闭环，「一直起不来」在日志里查无实据。
@@ -1510,7 +1620,11 @@ pub async fn service_action(
                     &format!(
                         "target=dfy-backend 启动 30s 后复核 48085={}——{}",
                         ready,
-                        if ready { "Spring Boot 已就绪" } else { "仍未监听：进程可能已退出，查 watchdog/start_failed 或 platform-spawn.log" }
+                        if ready {
+                            "Spring Boot 已就绪"
+                        } else {
+                            "仍未监听：进程可能已退出，查 watchdog/start_failed 或 platform-spawn.log"
+                        }
                     ),
                 );
                 crate::ops_events::record(
@@ -1520,7 +1634,11 @@ pub async fn service_action(
                     ready,
                     &format!(
                         "启动 30s 后确认：{}",
-                        if ready { "48085 已监听，服务就绪" } else { "48085 未监听，请查看启动日志定位" }
+                        if ready {
+                            "48085 已监听，服务就绪"
+                        } else {
+                            "48085 未监听，请查看启动日志定位"
+                        }
                     ),
                 );
             });
@@ -1539,11 +1657,19 @@ pub async fn service_action(
     // 进程名匹配的应用进程；运行判定与环境检查同源（appdetect）。
     if req.target == "dfy-spatial" {
         if !matches!(req.action.as_str(), "start" | "stop") {
-            return Json(serde_json::json!({ "ok": false, "error": format!("未知操作：{}", req.action) }));
+            return Json(
+                serde_json::json!({ "ok": false, "error": format!("未知操作：{}", req.action) }),
+            );
         }
         let label = crate::ops::resource::target_label("dfy-spatial").to_string();
-        let def = state.registry.iter().find(|d| d.id == "dfy-spatial").cloned();
-        let (products, names) = def.map(|d| (d.product_names, d.process_names)).unwrap_or_default();
+        let def = state
+            .registry
+            .iter()
+            .find(|d| d.id == "dfy-spatial")
+            .cloned();
+        let (products, names) = def
+            .map(|d| (d.product_names, d.process_names))
+            .unwrap_or_default();
         let running_before = {
             let n = names.clone();
             blocking(move || crate::ops::appdetect::is_app_running(&n)).await
@@ -1553,11 +1679,21 @@ pub async fn service_action(
             "INFO",
             "service_action",
             "app_request",
-            &format!("target=dfy-spatial action={} 操作前={}", req.action, if running_before { "运行中" } else { "已停止" }),
+            &format!(
+                "target=dfy-spatial action={} 操作前={}",
+                req.action,
+                if running_before {
+                    "运行中"
+                } else {
+                    "已停止"
+                }
+            ),
         );
         if req.action == "start" {
             if running_before {
-                return Json(serde_json::json!({ "ok": true, "running": true, "message": format!("{label}已在运行") }));
+                return Json(
+                    serde_json::json!({ "ok": true, "running": true, "message": format!("{label}已在运行") }),
+                );
             }
             // 主程序位置：卸载注册表（DisplayIcon/InstallLocation）优先，兜底扫
             // 平台约定安装目录——两处都取不到才报「未安装」
@@ -1591,7 +1727,10 @@ pub async fn service_action(
                             break;
                         }
                     }
-                    let exe_name = exe.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
+                    let exe_name = exe
+                        .file_name()
+                        .map(|s| s.to_string_lossy())
+                        .unwrap_or_default();
                     let message = if up {
                         format!("{label}已启动 · 桌面窗口即将打开（{exe_name}）")
                     } else {
@@ -1602,19 +1741,34 @@ pub async fn service_action(
                         "dfy-spatial",
                         "start",
                         up,
-                        &format!("手动启动（{}）", if up { "进程已出现" } else { "未检测到进程" }),
+                        &format!(
+                            "手动启动（{}）",
+                            if up {
+                                "进程已出现"
+                            } else {
+                                "未检测到进程"
+                            }
+                        ),
                     );
                     Json(serde_json::json!({ "ok": up, "running": up, "message": message }))
                 }
                 Err(e) => {
-                    crate::ops_events::record("user", "dfy-spatial", "start", false, &format!("启动失败：{e}"));
+                    crate::ops_events::record(
+                        "user",
+                        "dfy-spatial",
+                        "start",
+                        false,
+                        &format!("启动失败：{e}"),
+                    );
                     Json(serde_json::json!({ "ok": false, "error": format!("启动失败：{e}") }))
                 }
-            }
+            };
         } else {
             // stop：结束进程并复核消失（桌面应用无服务可停，按进程映像收口）
             if !running_before {
-                return Json(serde_json::json!({ "ok": true, "running": false, "message": format!("{label}未在运行") }));
+                return Json(
+                    serde_json::json!({ "ok": true, "running": false, "message": format!("{label}未在运行") }),
+                );
             }
             {
                 let n = names.clone();
@@ -1634,7 +1788,14 @@ pub async fn service_action(
                 "dfy-spatial",
                 "stop",
                 down,
-                &format!("手动停止（{}）", if down { "进程已结束" } else { "进程仍在运行" }),
+                &format!(
+                    "手动停止（{}）",
+                    if down {
+                        "进程已结束"
+                    } else {
+                        "进程仍在运行"
+                    }
+                ),
             );
             let message = if down {
                 format!("{label}已停止")
@@ -1645,10 +1806,14 @@ pub async fn service_action(
         }
     }
     if !UNINSTALLABLE.contains(&req.target.as_str()) {
-        return Json(serde_json::json!({ "ok": false, "error": format!("不支持的服务：{}", req.target) }));
+        return Json(
+            serde_json::json!({ "ok": false, "error": format!("不支持的服务：{}", req.target) }),
+        );
     }
     let Some((svc, _)) = crate::ops::env_repair::service_spec(&req.target) else {
-        return Json(serde_json::json!({ "ok": false, "error": format!("未找到 { } 的服务定义", req.target) }));
+        return Json(
+            serde_json::json!({ "ok": false, "error": format!("未找到 { } 的服务定义", req.target) }),
+        );
     };
     let verb = match req.action.as_str() {
         "start" => "start",
@@ -1670,7 +1835,11 @@ pub async fn service_action(
         &format!(
             "target={} action={verb} 操作前={} （net start/stop 通道）",
             req.target,
-            if running_now { "运行中" } else { "已停止" }
+            if running_now {
+                "运行中"
+            } else {
+                "已停止"
+            }
         ),
     );
     if running_now == (verb == "start") {
@@ -1679,12 +1848,27 @@ pub async fn service_action(
             "INFO",
             "service_action",
             "service_noop",
-            &format!("target={} 已是目标状态（{}），跳过 {}", req.target, if running_now { "运行中" } else { "已停止" }, verb),
+            &format!(
+                "target={} 已是目标状态（{}），跳过 {}",
+                req.target,
+                if running_now {
+                    "运行中"
+                } else {
+                    "已停止"
+                },
+                verb
+            ),
         );
-        return Json(serde_json::json!({ "ok": true, "running": running_now, "message": "已是目标状态，无需操作" }));
+        return Json(
+            serde_json::json!({ "ok": true, "running": running_now, "message": "已是目标状态，无需操作" }),
+        );
     }
     let args = format!("{verb} {svc}");
-    let label = format!("{} 服务{}", crate::ops::resource::target_label(&req.target), if verb == "start" { "启动" } else { "停止" });
+    let label = format!(
+        "{} 服务{}",
+        crate::ops::resource::target_label(&req.target),
+        if verb == "start" { "启动" } else { "停止" }
+    );
     let res = blocking(move || crate::ops::env_repair::runas_wait("net", &args)).await;
     match res {
         Ok(()) => {
@@ -1710,9 +1894,14 @@ pub async fn service_action(
                     &req.target,
                     &req.action,
                     true,
-                    &format!("{label}成功（Windows 服务 {}）", if running { "运行中" } else { "已停止" }),
+                    &format!(
+                        "{label}成功（Windows 服务 {}）",
+                        if running { "运行中" } else { "已停止" }
+                    ),
                 );
-                Json(serde_json::json!({ "ok": true, "running": running, "message": format!("{label}成功") }))
+                Json(
+                    serde_json::json!({ "ok": true, "running": running, "message": format!("{label}成功") }),
+                )
             } else {
                 crate::debug_log::entry(
                     crate::ops::process::PROC_SCOPE,
@@ -1727,9 +1916,14 @@ pub async fn service_action(
                     &req.target,
                     &req.action,
                     false,
-                    &format!("{label}后状态未达预期（当前{}）", if running { "运行中" } else { "已停止" }),
+                    &format!(
+                        "{label}后状态未达预期（当前{}）",
+                        if running { "运行中" } else { "已停止" }
+                    ),
                 );
-                Json(serde_json::json!({ "ok": false, "error": format!("{label}后状态未达预期（当前{}），可在服务管理器查看详情", if running { "运行中" } else { "已停止" }) }))
+                Json(
+                    serde_json::json!({ "ok": false, "error": format!("{label}后状态未达预期（当前{}），可在服务管理器查看详情", if running { "运行中" } else { "已停止" }) }),
+                )
             }
         }
         Err(e) => {
@@ -1738,7 +1932,11 @@ pub async fn service_action(
                 "ERROR",
                 "service_action",
                 "service_error",
-                &format!("target={} net {verb} 调用失败：{e}，耗时={:?}", req.target, t0.elapsed()),
+                &format!(
+                    "target={} net {verb} 调用失败：{e}，耗时={:?}",
+                    req.target,
+                    t0.elapsed()
+                ),
             );
             crate::ops_events::record(
                 "user",
@@ -1871,7 +2069,10 @@ pub async fn mysql_import(
     let database = req.database.clone().unwrap_or_default();
     let new_database = req.new_database.clone().unwrap_or_default();
     let on_error = req.on_error.clone().unwrap_or_else(|| "stop".into());
-    let strategy = req.conflict_strategy.clone().unwrap_or_else(|| "direct".into());
+    let strategy = req
+        .conflict_strategy
+        .clone()
+        .unwrap_or_else(|| "direct".into());
     let file_for_log = file.clone();
     let st = state.clone();
     let res = blocking(move || {
@@ -2114,7 +2315,9 @@ pub async fn mysql_import(
     .await;
     match res {
         Ok(result) => {
-            state.repair.log(format!("MySQL 导入完成：{}", file_for_log));
+            state
+                .repair
+                .log(format!("MySQL 导入完成：{}", file_for_log));
             Json(serde_json::Value::Object(result))
         }
         Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
@@ -2379,13 +2582,21 @@ fn extract_db_name(segment: &str, lower: &str, keyword: &str) -> Option<String> 
     if let Some(r) = orig.strip_prefix('`') {
         let end = r.find('`')?;
         let name = &r[..end];
-        return if name.is_empty() { None } else { Some(name.to_string()) };
+        return if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        };
     }
     let name: String = orig
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || (*c as u32) >= 0x4E00)
         .collect();
-    if name.is_empty() { None } else { Some(name) }
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
 }
 
 /// 脚本头部分析结果：建库/USE 检测 + 脚本涉及表名 + 是否自带 DROP TABLE。
@@ -2408,7 +2619,9 @@ fn analyze_sql_head(path: &str) -> Result<SqlHeadInfo, String> {
     let size = meta.len();
     let mut f = std::fs::File::open(path).map_err(|e| format!("无法读取 SQL 文件：{e}"))?;
     let mut buf = vec![0u8; 256 * 1024];
-    let n = f.read(&mut buf).map_err(|e| format!("无法读取 SQL 文件：{e}"))?;
+    let n = f
+        .read(&mut buf)
+        .map_err(|e| format!("无法读取 SQL 文件：{e}"))?;
     buf.truncate(n);
     let text = strip_sql_comments(&String::from_utf8_lossy(&buf));
     // 按分号切段 + 折叠空白，两版同长度（定位/取名共用偏移）
@@ -2429,7 +2642,10 @@ fn analyze_sql_head(path: &str) -> Result<SqlHeadInfo, String> {
         }
     }
     segments.push((cur, cur_lower));
-    let mut info = SqlHeadInfo { size, ..Default::default() };
+    let mut info = SqlHeadInfo {
+        size,
+        ..Default::default()
+    };
     for (seg, lower) in &segments {
         if !info.has_create_db && lower.contains("create database") {
             if let Some(name) = extract_db_name(seg, lower, "create database") {
@@ -2486,7 +2702,12 @@ fn extract_table_name(segment: &str, lower: &str) -> Option<String> {
     let (mut part, mut rest) = read_identifier_part(orig)?;
     loop {
         match rest.strip_prefix('.') {
-            Some(r) if r.starts_with('`') || r.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || (c as u32) >= 0x4E00) => {
+            Some(r)
+                if r.starts_with('`')
+                    || r.chars().next().is_some_and(|c| {
+                        c.is_ascii_alphanumeric() || c == '_' || (c as u32) >= 0x4E00
+                    }) =>
+            {
                 let (next, r2) = read_identifier_part(r)?;
                 part = next;
                 rest = r2;
@@ -2494,7 +2715,11 @@ fn extract_table_name(segment: &str, lower: &str) -> Option<String> {
             _ => break,
         }
     }
-    if part.is_empty() { None } else { Some(part) }
+    if part.is_empty() {
+        None
+    } else {
+        Some(part)
+    }
 }
 
 /// POST /api/env/repair/java-env —— 一键修复/接管 java 用户级环境变量（幂等）：
@@ -2541,7 +2766,9 @@ pub async fn uninstall(
         return Json(serde_json::json!({"ok": false, "error": "未知的目标组件"}));
     };
     if !UNINSTALLABLE.contains(&target) {
-        return Json(serde_json::json!({"ok": false, "error": "该组件暂不支持平台内卸载，请使用 AI 方案或控制面板手动卸载"}));
+        return Json(
+            serde_json::json!({"ok": false, "error": "该组件暂不支持平台内卸载，请使用 AI 方案或控制面板手动卸载"}),
+        );
     }
     let install_dir = registry_install_dir(&state, target);
     // 关联影响探测：nginx 是前端 SPA 的反代入口，卸载直接影响页面可达性；
@@ -2558,7 +2785,9 @@ pub async fn uninstall(
                 "target=dfy-backend 48085监听={backend_up} —— 卸载后反代 /admin-api/ 将 502，前端页面不可用"
             ),
         );
-        notices.push("卸载后 Nginx 反代 /admin-api/ 将返回 502，前端页面不可用（重新安装后恢复）".into());
+        notices.push(
+            "卸载后 Nginx 反代 /admin-api/ 将返回 502，前端页面不可用（重新安装后恢复）".into(),
+        );
         notices.push("将停止平台拉起的 Java 进程（不影响机器上其他 Java 程序）".into());
     } else if target == "dfy-ui" {
         debug_log::entry(
@@ -2568,7 +2797,8 @@ pub async fn uninstall(
             "dependency_check",
             "target=dfy-ui —— 卸载后 Nginx root 指向目录消失，前端页面将 404",
         );
-        notices.push("卸载后 Nginx 的 root 指向目录消失，前端页面将返回 404（重新安装后恢复）".into());
+        notices
+            .push("卸载后 Nginx 的 root 指向目录消失，前端页面将返回 404（重新安装后恢复）".into());
     } else if target == "gateway-console" {
         debug_log::entry(
             debug_log::APP_SCOPE,
@@ -2577,7 +2807,8 @@ pub async fn uninstall(
             "dependency_check",
             "target=gateway-console —— 静态托管（Nginx :4200），卸载后 4200 页面不可用；将摘除托管配置，Nginx 与其他站点不受影响",
         );
-        notices.push("卸载后边缘网关控制台（http://127.0.0.1:4200）将不可用（重新安装后恢复）".into());
+        notices
+            .push("卸载后边缘网关控制台（http://127.0.0.1:4200）将不可用（重新安装后恢复）".into());
         notices.push("将从 Nginx 摘除 4200 托管配置并热加载（Nginx 本身不停止，其他站点不受影响），再删除目录".into());
     } else if target == "nginx" {
         let backend_port_free = blocking(|| port_holder(48085)).await.is_none();
@@ -2629,9 +2860,17 @@ pub async fn uninstall(
     ) {
         Ok(()) => {
             for n in &notices {
-                crate::ops_events::record("user", target, "uninstall", true, &format!("影响提示：{n}"));
+                crate::ops_events::record(
+                    "user",
+                    target,
+                    "uninstall",
+                    true,
+                    &format!("影响提示：{n}"),
+                );
             }
-            Json(serde_json::json!({"ok": true, "action": "uninstall", "message": message, "notices": notices}))
+            Json(
+                serde_json::json!({"ok": true, "action": "uninstall", "message": message, "notices": notices}),
+            )
         }
         Err(e) => {
             // 发起失败（已有任务在执行等）：完成事件由 finish() 记，这里补「试过但没成」
@@ -2715,7 +2954,11 @@ fn build_plan_prompt(
         for (label, on) in installed {
             p.push_str(&format!(
                 "- {label}：{}\n",
-                if *on { "已安装（有 Windows 服务）" } else { "未安装" }
+                if *on {
+                    "已安装（有 Windows 服务）"
+                } else {
+                    "未安装"
+                }
             ));
         }
     }
@@ -2784,10 +3027,15 @@ fn parse_plan_reply(text: &str) -> RepairPlan {
             let mut steps = Vec::new();
             if let Some(arr) = v["steps"].as_array() {
                 for s in arr {
-                    let command = s["command"].as_str().map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+                    let command = s["command"]
+                        .as_str()
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| !c.is_empty());
                     // isExecutable 由后端按白名单裁决，不信任模型自述
-                    let is_executable =
-                        command.as_deref().map(|c| resource::validate_command(c).is_ok()).unwrap_or(false);
+                    let is_executable = command
+                        .as_deref()
+                        .map(|c| resource::validate_command(c).is_ok())
+                        .unwrap_or(false);
                     steps.push(PlanStep {
                         title: s["title"].as_str().unwrap_or("未命名步骤").to_string(),
                         detail: s["detail"].as_str().unwrap_or("").to_string(),
@@ -3029,11 +3277,16 @@ pub async fn repair_exec(
                     "ERROR",
                     "repair_exec",
                     "timeout",
-                    &format!("命令：{cmd} 执行超时（10 分钟硬超时触发，耗时={:?}）", t0.elapsed()),
+                    &format!(
+                        "命令：{cmd} 执行超时（10 分钟硬超时触发，耗时={:?}）",
+                        t0.elapsed()
+                    ),
                 );
                 Json(ExecResult {
                     ok: false,
-                    error: Some("命令执行超时（10 分钟），请检查目标安装器是否在等待界面输入".into()),
+                    error: Some(
+                        "命令执行超时（10 分钟），请检查目标安装器是否在等待界面输入".into(),
+                    ),
                 })
             }
         }
@@ -3126,10 +3379,7 @@ mod tests {
             target: Some("mysql".into()),
             in_convention_dir: true,
         }];
-        let installed = vec![
-            ("MySQL".to_string(), false),
-            ("Redis".to_string(), true),
-        ];
+        let installed = vec![("MySQL".to_string(), false), ("Redis".to_string(), true)];
         let p = build_plan_prompt(&items, &files, &installed, None, None);
         assert!(p.contains("dep-mysql") && p.contains("3306 可达"));
         assert!(p.contains("mysql-installer-community-8.0.42.0.msi"));
@@ -3137,7 +3387,13 @@ mod tests {
         assert!(p.contains("MySQL：未安装") && p.contains("Redis：已安装"));
         let p_empty = build_plan_prompt(&items, &[], &installed, None, None);
         assert!(p_empty.contains("未配置或没有识别出的安装包"));
-        let p_follow = build_plan_prompt(&items, &files, &installed, Some("上一轮：装 MySQL"), Some("端口还是不通"));
+        let p_follow = build_plan_prompt(
+            &items,
+            &files,
+            &installed,
+            Some("上一轮：装 MySQL"),
+            Some("端口还是不通"),
+        );
         assert!(p_follow.contains("上一轮：装 MySQL") && p_follow.contains("端口还是不通"));
     }
 
@@ -3161,7 +3417,11 @@ mod tests {
         assert!(info.has_create_db);
         assert_eq!(info.create_db_name.as_deref(), Some("my_shop"));
         assert_eq!(info.use_db.as_deref(), Some("my_shop"));
-        assert!(info.tables.contains(&"t".to_string()), "应提取脚本表名: {:?}", info.tables);
+        assert!(
+            info.tables.contains(&"t".to_string()),
+            "应提取脚本表名: {:?}",
+            info.tables
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -3198,9 +3458,16 @@ mod tests {
         .unwrap();
         let info = analyze_sql_head(path.to_str().unwrap()).unwrap();
         assert!(info.has_drop_table);
-        assert!(info.tables.contains(&"users".to_string()), "db.tbl 形态应取纯表名: {:?}", info.tables);
+        assert!(
+            info.tables.contains(&"users".to_string()),
+            "db.tbl 形态应取纯表名: {:?}",
+            info.tables
+        );
         assert!(info.tables.contains(&"orders".to_string()));
-        assert!(!info.tables.contains(&"commented_out".to_string()), "注释里的表不应提取");
+        assert!(
+            !info.tables.contains(&"commented_out".to_string()),
+            "注释里的表不应提取"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

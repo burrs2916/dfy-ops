@@ -43,7 +43,10 @@ pub fn strip_ansi(s: &str) -> String {
             }
             i = j;
         // APC/DCS/PM 等：\x1bPX 到 ST
-        } else if bytes[i] == 0x1b && i + 1 < bytes.len() && (bytes[i + 1] == b'P' || bytes[i + 1] == b'(' || bytes[i + 1] == b')') {
+        } else if bytes[i] == 0x1b
+            && i + 1 < bytes.len()
+            && (bytes[i + 1] == b'P' || bytes[i + 1] == b'(' || bytes[i + 1] == b')')
+        {
             let mut j = i + 2;
             while j + 1 < bytes.len() {
                 if bytes[j] == 0x1b && bytes[j + 1] == b'\\' {
@@ -69,10 +72,15 @@ pub fn strip_ansi(s: &str) -> String {
 fn utf8_char_len(b: u8) -> usize {
     // 单字节字符或 continuation byte（后者不应单独出现）都按 1 字节复制，
     // 不做边界判定让它变成替换符——用户需要看到乱码里的原始字节来诊断。
-    if b < 0xc0 { 1 }
-    else if b < 0xe0 { 2 }
-    else if b < 0xf0 { 3 }
-    else { 4 }
+    if b < 0xc0 {
+        1
+    } else if b < 0xe0 {
+        2
+    } else if b < 0xf0 {
+        3
+    } else {
+        4
+    }
 }
 
 /// 日志文件名判定：`.log` 结尾，或 `.log.<日期>` 轮转形态。

@@ -111,8 +111,7 @@ impl AiModelConfig {
             .filter(|e| e.provider_id == id)
             .map(|e| e.id.clone())
             .collect();
-        self.models
-            .retain(|m| !ep_ids.contains(&m.endpoint_id));
+        self.models.retain(|m| !ep_ids.contains(&m.endpoint_id));
         self.endpoints.retain(|e| e.provider_id != id);
         self.providers.retain(|p| p.id != id);
         self.clear_active_if_gone();
@@ -141,7 +140,10 @@ impl AiModelConfig {
     pub fn resolve(&self, model_id: &str) -> Option<ResolvedLlm> {
         let model = self.models.iter().find(|m| m.id == model_id)?;
         let endpoint = self.endpoints.iter().find(|e| e.id == model.endpoint_id)?;
-        let provider = self.providers.iter().find(|p| p.id == endpoint.provider_id)?;
+        let provider = self
+            .providers
+            .iter()
+            .find(|p| p.id == endpoint.provider_id)?;
         Some(ResolvedLlm {
             api_type: endpoint.api_type.clone(),
             base_url: endpoint.base_url.clone(),

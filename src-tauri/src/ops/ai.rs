@@ -26,7 +26,10 @@ async fn analyze_openai(target: &ResolvedLlm, prompt: String) -> Result<String, 
         .await
         .map_err(|e| format!("请求失败: {e}"))?;
     let status = resp.status();
-    let json: serde_json::Value = resp.json().await.map_err(|e| format!("响应解析失败: {e}"))?;
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("响应解析失败: {e}"))?;
     if !status.is_success() {
         let msg = json["error"]["message"].as_str().unwrap_or("未知错误");
         return Err(format!("HTTP {status}: {msg}"));
@@ -58,12 +61,18 @@ async fn analyze_anthropic(target: &ResolvedLlm, prompt: String) -> Result<Strin
         .await
         .map_err(|e| format!("请求失败: {e}"))?;
     let status = resp.status();
-    let json: serde_json::Value = resp.json().await.map_err(|e| format!("响应解析失败: {e}"))?;
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("响应解析失败: {e}"))?;
     if !status.is_success() {
         let msg = json["error"]["message"].as_str().unwrap_or("未知错误");
         return Err(format!("HTTP {status}: {msg}"));
     }
-    let text = json["content"][0]["text"].as_str().unwrap_or("").to_string();
+    let text = json["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
     if text.is_empty() {
         return Err("模型返回了空内容".into());
     }
@@ -91,10 +100,7 @@ pub async fn test_endpoint(endpoint: &AiEndpoint, api_key: &str) -> Result<Strin
     } else {
         req.bearer_auth(api_key)
     };
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("无法连接: {e}"))?;
+    let resp = req.send().await.map_err(|e| format!("无法连接: {e}"))?;
     let status = resp.status();
     if status.is_success() {
         Ok(format!("连接成功（HTTP {status}）"))
@@ -112,5 +118,8 @@ pub async fn test_model(target: &ResolvedLlm) -> Result<String, String> {
         "这是一次连通性测试，请只回复两个字符：OK".to_string(),
     )
     .await?;
-    Ok(format!("模型可用，回复：{}", reply.chars().take(40).collect::<String>()))
+    Ok(format!(
+        "模型可用，回复：{}",
+        reply.chars().take(40).collect::<String>()
+    ))
 }

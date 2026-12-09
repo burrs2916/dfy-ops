@@ -54,7 +54,8 @@ pub fn check_http(url: &str, timeout_ms: u64) -> bool {
     let Some(addr) = resolve(&host, port) else {
         return false;
     };
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms))
+    else {
         return false;
     };
     stream

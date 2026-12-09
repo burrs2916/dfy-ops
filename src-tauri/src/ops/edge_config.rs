@@ -60,7 +60,11 @@ pub fn effective_ports(install_dir: &Path, fallback: &[u16]) -> Vec<u16> {
                     ports.push(w);
                 }
             }
-            if ports.is_empty() { fallback.to_vec() } else { ports }
+            if ports.is_empty() {
+                fallback.to_vec()
+            } else {
+                ports
+            }
         }
         _ => fallback.to_vec(),
     }
@@ -73,7 +77,11 @@ const FIELDS: [(&str, &str, &str); 8] = [
     ("http", "port", "http_port"),
     ("websocket", "bind", "ws_bind"),
     ("websocket", "port", "ws_port"),
-    ("upstream.external", "upstream_server_url", "upstream_server_url"),
+    (
+        "upstream.external",
+        "upstream_server_url",
+        "upstream_server_url",
+    ),
     ("greptimedb", "addr", "greptime_addr"),
     ("VerneMQ", "broker_url", "mqtt_broker_url"),
     ("VerneMQ", "broker_port", "mqtt_broker_port"),

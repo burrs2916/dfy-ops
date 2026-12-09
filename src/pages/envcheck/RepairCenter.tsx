@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { LinkifiedText } from "../../components/LinkifiedText";
 import {
   Alert,
-  Badge,
   Box,
   Button,
   Checkbox,
@@ -12,19 +11,11 @@ import {
   DialogActions,
   DialogContent,
   DialogTitle,
-  Divider,
   FormControlLabel,
-  IconButton,
   Paper,
   Snackbar,
   Stack,
   Tab,
-  Table,
-  TableBody,
-  TableCell,
-  TableContainer,
-  TableHead,
-  TableRow,
   Tabs,
   TextField,
   Tooltip,
@@ -34,14 +25,12 @@ import {
   Bolt,
   Check,
   Cloud,
-  ContentCopy,
   DeleteOutline,
   Inventory2,
   Pause,
   PlayArrow,
   Refresh,
   SettingsEthernet,
-  SmartToy,
   UploadFile,
   Widgets,
 } from "@mui/icons-material";
@@ -50,10 +39,9 @@ import { useNavigate } from "react-router-dom";
 import { api } from "../../api";
 import { AccessLinks } from "../../components/AccessLinks";
 import { useAppSettingsStore, useOpsStore } from "../../store";
-import type { EnvCheckItem, RepairPlan, ResourceScan, UninstallTargetStatus } from "../../types";
+import type { ResourceScan, UninstallTargetStatus } from "../../types";
 import { MONO_STACK } from "../../theme";
 import EmptyBlock from "./EmptyBlock";
-import StatusDot from "./StatusDot";
 import OpsEventTimeline from "../../components/OpsEventTimeline";
 import {
   CONVENTION_DIR,
@@ -61,27 +49,22 @@ import {
   MANAGED_ENDPOINT_TARGETS,
   SERVICE_TARGETS,
   SOFTWARE_ORDER,
-  STATUS_HEX,
-  STATUS_LABEL,
   TARGET_DESC,
   TARGET_LABEL,
-  configTarget,
   fmtSize,
-  repairTarget,
 } from "./shared";
 import { TARGET_ICON } from "./icons";
 import BackendInstallDialog, { type ExternalConfigPayload } from "./BackendInstallDialog";
 
-/** 修复中心：问题项汇总 + 一键修复（资源包→在线）+ AI 方案（代执行/复制 + 追问）+ 已安装组件卸载。 */
+/** 修复中心：软件安装维护（一键安装 / 卸载 / 启停）+ 已安装组件卸载。
+ *  检测结果统一在「检测结果」页签的表格里只读展示，此处不再重复问题清单与 AI 方案。 */
 export default function RepairCenter({
-  pending,
   repairDisabled,
   repairRunning,
   activeTarget,
   onRepair,
   onUninstall,
 }: {
-  pending: { reportId: string; reportName: string; item: EnvCheckItem }[];
   repairDisabled: boolean;
   /** 修复/卸载任务是否在跑：结束后自动刷新安装痕迹与资源目录 */
   repairRunning: boolean;
@@ -95,14 +78,6 @@ export default function RepairCenter({
   const [backendCfgOpen, setBackendCfgOpen] = useState(false);
   const [scan, setScan] = useState<ResourceScan | null>(null);
   const [installed, setInstalled] = useState<UninstallTargetStatus[]>([]);
-  const [plan, setPlan] = useState<RepairPlan | null>(null);
-  const [planItems, setPlanItems] = useState<EnvCheckItem[]>([]);
-  const [planning, setPlanning] = useState(false);
-  const [planError, setPlanError] = useState<string | null>(null);
-  const [followUp, setFollowUp] = useState("");
-  // 代执行确认弹窗：仅保存待确认命令，确认后才发请求
-  const [execCommand, setExecCommand] = useState<string | null>(null);
-  const [executing, setExecuting] = useState(false);
   // 卸载确认弹窗：target 待卸载组件；removeData 默认不勾（数据库数据不可恢复）
   const [uninstallTarget, setUninstallTarget] = useState<UninstallTargetStatus | null>(null);
   const [removeData, setRemoveData] = useState(false);
@@ -115,17 +90,12 @@ export default function RepairCenter({
     msg: "",
     severity: "success",
   });
-  // AI 方案「复制全部」的瞬时反馈
-  const [planCopied, setPlanCopied] = useState(false);
   // 启停事件时间轴刷新键：onServiceAction / 安装完成后递增
   const [eventRefresh, setEventRefresh] = useState(0);
   // 安装痕迹首次探测中（Windows 上 sc/注册表扫描需 1-2 秒，先如实显示加载态）
   const [probing, setProbing] = useState(true);
   // 探测请求本身失败（后端未启动等）：与「未安装」区分开，避免误导一键安装
   const [probeFailed, setProbeFailed] = useState(false);
-  // 子导航：「安装维护」= 装软件主流程；「环境问题与 AI 方案」= 检测问题跟进。
-  // MySQL 管理 / Redis 管理已独立为顶级入口（/mysql、/redis），本页专注环境安装与修复。
-  const [subTab, setSubTab] = useState<"install" | "issues">("install");
 
   // 进入修复中心 / 目录配置变化 / 任务结束时：扫资源目录 + 探测安装痕迹
   useEffect(() => {
@@ -275,65 +245,6 @@ export default function RepairCenter({
       void useOpsStore.getState().refreshEnvAll();
     }
   }, [probeStatus]);
-
-  /** AI 方案：首次用当前问题项；追问时携带上一轮方案文本。 */
-  const generatePlan = useCallback(
-    async (items: EnvCheckItem[], previous?: string, question?: string) => {
-      setPlanning(true);
-      setPlanError(null);
-      try {
-        const p = await api.repairPlan(items, previous, question);
-        if (!p.ok) {
-          setPlanError(p.error || "生成方案失败");
-        } else {
-          setPlan(p);
-          setPlanItems(items);
-          setFollowUp("");
-        }
-      } catch (e) {
-        setPlanError(e instanceof Error ? e.message : String(e));
-      } finally {
-        setPlanning(false);
-      }
-    },
-    []
-  );
-
-  /** 上一轮方案的可读文本（追问时作为模型上下文）。 */
-  const planAsText = useCallback(
-    (p: RepairPlan) =>
-      [p.summary, ...p.steps.map((s, i) => `${i + 1}. ${s.title}${s.detail ? `：${s.detail}` : ""}${s.command ? `（命令：${s.command}）` : ""}`)].join("\n"),
-    []
-  );
-
-  const submitFollowUp = useCallback(() => {
-    const q = followUp.trim();
-    if (!q || !plan || planning) return; // planning 防重：思考中不允许再次提交
-    void generatePlan(planItems.length ? planItems : pending.map((e) => e.item), planAsText(plan), q);
-  }, [followUp, plan, planning, planItems, pending, generatePlan, planAsText]);
-
-  const doExec = useCallback(async () => {
-    if (!execCommand) return;
-    setExecuting(true);
-    try {
-      const r = await api.repairExec(execCommand);
-      setExecCommand(null);
-      if (r.ok) {
-        setSnack({ open: true, msg: "命令执行成功，请稍后点「重新检查」验证环境", severity: "success" });
-      } else {
-        setSnack({ open: true, msg: r.error || "命令执行失败", severity: "error" });
-      }
-    } catch (e) {
-      setExecCommand(null);
-      setSnack({
-        open: true,
-        msg: e instanceof Error ? e.message : String(e),
-        severity: "error",
-      });
-    } finally {
-      setExecuting(false);
-    }
-  }, [execCommand]);
 
   /** 卸载确认：removeData=true 时连数据目录一起删（不可恢复，弹窗里已显式勾选）。 */
   const doUninstall = useCallback(() => {
@@ -823,22 +734,8 @@ export default function RepairCenter({
 
   return (
     <Stack spacing={2}>
-      <Tabs value={subTab} onChange={(_, v: "install" | "issues") => setSubTab(v)}>
-        <Tab value="install" label="安装维护" />
-        <Tab
-          value="issues"
-          label={
-            <Badge color="error" badgeContent={pending.length > 0 ? pending.length : undefined}>
-              环境问题与 AI 方案
-            </Badge>
-          }
-        />
-      </Tabs>
-
-      {/* ===== 安装维护：页头 + 三个并列子 Tab（待安装/已安装/远程部署） =====
-          CSS 隐藏挂载（display 切换）：切到「环境问题」页不卸载本面板，
-          探测结果与卡片状态原样保留，切回即现 */}
-      <Box sx={{ display: subTab === "install" ? undefined : "none" }}>
+      {/* ===== 安装维护：软件清单 + 三个并列子 Tab（待安装/已安装/远程部署） ===== */}
+      <Box>
           <Box sx={{ mb: -0.5 }}>
             <Typography variant="h6" sx={{ fontWeight: 700, letterSpacing: 0.2 }}>
               环境修复
@@ -1022,230 +919,6 @@ export default function RepairCenter({
             );
           })()}
       </Box>
-
-      {/* ===== 环境问题与 AI 方案（CSS 隐藏挂载：切页不丢 AI 方案卡与追问输入） ===== */}
-      <Box sx={{ display: subTab === "issues" ? undefined : "none" }}>
-          {planError && <Alert severity="error">{planError}</Alert>}
-
-      {/* 问题项汇总 */}
-      <Paper variant="outlined" sx={{ overflow: "hidden" }}>
-        <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ px: 2, pt: 1.5, pb: 1 }}>
-          <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
-            待处理问题项（{pending.length}）
-          </Typography>
-          <Button
-            size="small"
-            variant="contained"
-            startIcon={planning ? <CircularProgress size={14} color="inherit" /> : <SmartToy />}
-            disabled={planning || pending.length === 0}
-            onClick={() => void generatePlan(pending.map((e) => e.item))}
-          >
-            {planning ? "生成中…" : "AI 生成修复方案"}
-          </Button>
-        </Stack>
-        <Divider />
-        <TableContainer>
-          <Table size="small" sx={{ tableLayout: "fixed" }}>
-            <TableHead>
-              <TableRow sx={{ bgcolor: "rgba(0,0,0,0.03)" }}>
-                <TableCell sx={{ width: 86 }}>状态</TableCell>
-                <TableCell sx={{ width: 210 }}>检查项</TableCell>
-                <TableCell>检测值</TableCell>
-                <TableCell sx={{ width: 110 }}>操作</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
-              {pending.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={4} align="center">
-                    <Typography variant="caption" color="text.secondary">
-                      没有待处理的环境问题
-                    </Typography>
-                  </TableCell>
-                </TableRow>
-              ) : (
-                pending.map(({ reportId, reportName, item }) => {
-                  const target = repairTarget(item.id);
-                  const cfg = configTarget(item.id);
-                  return (
-                    <TableRow key={`${reportId}::${item.id}`} sx={{ "& td": { verticalAlign: "top", py: 1 } }}>
-                      <TableCell>
-                        <Stack direction="row" spacing={0.75} alignItems="center">
-                          <StatusDot status={item.status} />
-                          <Typography variant="caption" sx={{ color: STATUS_HEX[item.status], fontWeight: 700 }}>
-                            {STATUS_LABEL[item.status]}
-                          </Typography>
-                        </Stack>
-                      </TableCell>
-                      <TableCell>
-                        <Typography variant="body2" sx={{ fontWeight: 600 }}>
-                          {item.name}
-                        </Typography>
-                        <Typography variant="caption" color="text.secondary">
-                          {reportName}
-                        </Typography>
-                      </TableCell>
-                      <TableCell>
-                        <Typography variant="body2" sx={{ fontFamily: MONO_STACK, wordBreak: "break-all", color: "text.secondary" }}>
-                          {item.actual}
-                        </Typography>
-                      </TableCell>
-                      <TableCell>
-                        {target ? (
-                          <Button
-                            size="small"
-                            variant="contained"
-                            color="warning"
-                            disabled={repairDisabled}
-                            onClick={() => launchInstall(target)}
-                            sx={{ textTransform: "none", px: 1 }}
-                          >
-                            一键修复
-                          </Button>
-                        ) : cfg ? (
-                          <Button
-                            size="small"
-                            variant="outlined"
-                            onClick={gotoRemoteDeploy}
-                            sx={{ textTransform: "none", px: 1, whiteSpace: "nowrap" }}
-                          >
-                            去远程部署
-                          </Button>
-                        ) : (
-                          <Typography variant="caption" color="text.secondary">
-                            AI 方案 / 手动
-                          </Typography>
-                        )}
-                      </TableCell>
-                    </TableRow>
-                  );
-                })
-              )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-      </Paper>
-
-      {/* AI 方案卡片 */}
-      {plan && (
-        <Paper variant="outlined" sx={{ overflow: "hidden" }}>
-          <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ px: 2, pt: 1.5 }}>
-            <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
-              AI 修复方案{plan.mode === "text" ? "（原始建议）" : ""}
-            </Typography>
-            <Stack direction="row" spacing={1} alignItems="center">
-              <Chip size="small" label={plan.mode === "ai" ? "结构化步骤" : "文本建议"} color="primary" variant="outlined" />
-              {/* 全文复制：方案多步时避免逐条点复制 */}
-              <Button
-                size="small"
-                startIcon={planCopied ? <Check /> : <ContentCopy />}
-                onClick={() => {
-                  navigator.clipboard?.writeText(planAsText(plan));
-                  setPlanCopied(true);
-                  setTimeout(() => setPlanCopied(false), 1500);
-                }}
-                sx={{ textTransform: "none" }}
-              >
-                {planCopied ? "已复制" : "复制全部"}
-              </Button>
-            </Stack>
-          </Stack>
-          <Typography variant="body2" sx={{ px: 2, pt: 0.5, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
-            {plan.summary}
-          </Typography>
-          {plan.steps.map((s, i) => (
-            <Box key={i} sx={{ px: 2, py: 1 }}>
-              <Stack direction="row" spacing={1} alignItems="center">
-                <Typography variant="body2" sx={{ fontWeight: 700, flex: 1, minWidth: 0 }}>
-                  {i + 1}. {s.title}
-                </Typography>
-                {s.command &&
-                  (s.isExecutable ? (
-                    <Button
-                      size="small"
-                      variant="contained"
-                      color="warning"
-                      onClick={() => setExecCommand(s.command)}
-                      sx={{ textTransform: "none" }}
-                    >
-                      代执行
-                    </Button>
-                  ) : (
-                    <IconButton
-                      size="small"
-                      title="复制命令（白名单外仅支持手动执行）"
-                      onClick={() => navigator.clipboard?.writeText(s.command!)}
-                    >
-                      <ContentCopy fontSize="small" sx={{ color: "text.secondary" }} />
-                    </IconButton>
-                  ))}
-              </Stack>
-              {s.detail && (
-                <Typography variant="body2" color="text.secondary" sx={{ mt: 0.25, whiteSpace: "pre-wrap" }}>
-                  {s.detail}
-                </Typography>
-              )}
-              {s.command && (
-                <Typography
-                  variant="caption"
-                  sx={{ display: "block", mt: 0.5, fontFamily: MONO_STACK, wordBreak: "break-all", color: "text.primary" }}
-                >
-                  {s.command}
-                </Typography>
-              )}
-            </Box>
-          ))}
-          <Divider />
-          <Stack direction="row" spacing={1} sx={{ px: 2, py: 1.5 }} alignItems="center">
-            <TextField
-              size="small"
-              fullWidth
-              placeholder="对方案有疑问？输入追问，AI 将基于当前方案继续作答"
-              value={followUp}
-              onChange={(e) => setFollowUp(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && followUp.trim() && !planning) submitFollowUp();
-              }}
-            />
-            <Button
-              size="small"
-              variant="outlined"
-              disabled={planning || !followUp.trim()}
-              onClick={submitFollowUp}
-              sx={{ textTransform: "none", whiteSpace: "nowrap" }}
-            >
-              {planning ? "思考中…" : "追问"}
-            </Button>
-          </Stack>
-        </Paper>
-      )}
-      </Box>
-
-      {/* 代执行确认弹窗：白名单命令 + UAC 提权，执行前必须人工确认 */}
-      <Dialog open={!!execCommand} onClose={() => !executing && setExecCommand(null)} maxWidth="sm" fullWidth>
-        <DialogTitle>确认代执行命令</DialogTitle>
-        <DialogContent>
-          <Typography variant="body2" color="text.secondary">
-            该命令将在本机以管理员权限执行（请在随后弹出的 UAC 窗口确认）：
-          </Typography>
-          <Paper variant="outlined" sx={{ p: 1.5, mt: 1, bgcolor: "action.hover" }}>
-            <Typography variant="body2" sx={{ fontFamily: MONO_STACK, wordBreak: "break-all" }}>
-              {execCommand}
-            </Typography>
-          </Paper>
-          <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1 }}>
-            仅白名单程序（msiexec / winget / choco / sc / net / netsh / robocopy / xcopy / curl）的单条命令可代执行；复杂操作请复制到终端手动执行。
-          </Typography>
-        </DialogContent>
-        <DialogActions>
-          <Button size="small" onClick={() => setExecCommand(null)} disabled={executing}>
-            取消
-          </Button>
-          <Button size="small" variant="contained" onClick={doExec} disabled={executing}>
-            {executing ? "执行中…" : "执行"}
-          </Button>
-        </DialogActions>
-      </Dialog>
 
       {/* 卸载确认弹窗：删数据必须显式勾选（数据库数据不可恢复）；java 走 MSI 静默卸载，无数据选项 */}
       <Dialog open={!!uninstallTarget} onClose={() => setUninstallTarget(null)} maxWidth="sm" fullWidth>

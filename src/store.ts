@@ -16,11 +16,19 @@ interface OpsState {
   /** 应用启动时检测一次；已检测过则直接复用缓存（页面切换零开销） */
   bootstrap: () => Promise<void>;
   /** 手动「刷新全部」：状态 + 环境 + 时间戳（状态与环境并行探测） */
-  refreshAll: () => Promise<void>;
+  /** 全量刷新：状态 + 环境。
+   *  环境默认走缓存（force=false）——进页面/启动直接吃持久缓存，不重探；
+   *  envForce=true 用于「状态更新」场景（安装/卸载/启停完成、手动刷新、实时轮询），
+   *  强制重探并由后端回写持久缓存。 */
+  refreshAll: (opts?: { envForce?: boolean }) => Promise<void>;
   /** 仅刷新环境（不重探服务状态）；force 重探，返回是否成功（供页面给出错误反馈） */
   refreshEnvAll: () => Promise<boolean>;
   /** 单服务刷新：状态 + 该服务环境，局部替换，不触发全量探测 */
   refreshServices: (ids: string[]) => Promise<void>;
+  /** 运维事件时间轴刷新信号：安装/卸载/启停等任务事件落库后递增，
+   *  时间轴组件订阅它重取——保证「每个事件发生 → 时间轴立即可见」 */
+  eventBump: number;
+  bumpEvents: () => void;
   /** 标记「去连接配置」引导；Redis 管理页消费后由页面回调清除 */
   setRedisConfigPending: (v: boolean) => void;
 }
@@ -34,21 +42,26 @@ export const useOpsStore = create<OpsState>((set, get) => ({
   lastUpdate: null,
   redisConfigPending: false,
   setRedisConfigPending: (v) => set({ redisConfigPending: v }),
+  eventBump: 0,
+  bumpEvents: () => set((s) => ({ eventBump: s.eventBump + 1 })),
   bootstrap: async () => {
     // 已检测过（应用启动后首次进入任意页面时完成）：直接复用缓存，
     // 切换页面 / 返回总览不再触发全量探测（此前每次 mount 都全量重探，
-    // Windows 上一次要十几秒，「正在检测服务状态与环境…」反复出现）
+    // Windows 上一次要十几秒，「正在检测服务状态与环境…」反复出现）。
+    // 应用重启后首次进入：后端读磁盘持久缓存（env-report-cache.json）秒回，
+    // 仍然不重探——只有状态更新（安装/卸载/启停/手动刷新）才 force 重探。
     if (get().bootstrapped) return;
     await get().refreshAll();
   },
-  refreshAll: async () => {
+  refreshAll: async (opts) => {
     set({ loading: true, error: null });
     try {
       // 状态与环境并行：二者都是后端全量探测，串行要等两份时间；
-      // env force=true：手动刷新要新数据，不能被后端 60s 缓存吞掉
+      // 环境默认 force=false（持久缓存直接返回，进页面零等待）——只有
+      // 状态更新（安装/卸载/启停/手动刷新）才 envForce=true 真重探
       const [services, envList] = await Promise.all([
         api.listServices(),
-        api.envCheckAll(true),
+        api.envCheckAll(opts?.envForce === true),
       ]);
       const envMap: Record<string, ServiceEnvReport> = {};
       envList.forEach((r) => (envMap[r.id] = r));
@@ -70,7 +83,7 @@ export const useOpsStore = create<OpsState>((set, get) => ({
   },
   refreshEnvAll: async () => {
     try {
-      // force=true：环境页「重新检查」/轮询都要真实重探，不走后端缓存
+      // force=true：「重新检查」/轮询 = 状态更新场景，必须真实重探（不吃持久缓存）
       const envList = await api.envCheckAll(true);
       const envMap: Record<string, ServiceEnvReport> = {};
       envList.forEach((r) => (envMap[r.id] = r));
@@ -116,8 +129,10 @@ export function ensureRepairWatch(): void {
       if (!job.running) {
         window.clearInterval(repairWatchTimer!);
         repairWatchTimer = null;
-        // 任务结束 = 环境事实变了（装了/卸了/部署了）→ 全量重检一次
-        void useOpsStore.getState().refreshAll();
+        // 任务结束 = 状态更新（装了/卸了/部署了）→ 全量重检一次（envForce 真重探）
+        void useOpsStore.getState().refreshAll({ envForce: true });
+        // 安装/卸载事件已落 ops_events.jsonl → 时间轴立即重取（每个事件都要看到）
+        useOpsStore.getState().bumpEvents();
       }
     } catch {
       /* 单次轮询失败忽略，下一轮重试 */

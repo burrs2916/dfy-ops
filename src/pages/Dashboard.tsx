@@ -118,16 +118,17 @@ export default function Dashboard() {
     void bootstrap();
   }, [bootstrap]);
 
-  // 手动「刷新」：状态 + 环境全量并行 + 时间戳（store 内处理）
+  // 手动「刷新」：状态 + 环境全量并行 + 时间戳（envForce：手动刷新 = 状态更新，
+  // 环境必须真重探拿新结论，不吃缓存）
   const manualRefresh = useCallback(() => {
-    void refreshAll();
+    void refreshAll({ envForce: true });
   }, [refreshAll]);
 
   // 实时轮询（默认关闭）：开关打开且对应间隔 > 0 才启用
   useEffect(() => {
     if (!live || statusRefreshMs <= 0) return;
     const id = window.setInterval(async () => {
-      await refreshAll();
+      await refreshAll({ envForce: true });
     }, statusRefreshMs);
     return () => window.clearInterval(id);
   }, [live, refreshAll, statusRefreshMs]);
@@ -174,7 +175,7 @@ export default function Dashboard() {
       lines.push("（无环境检查数据）");
     } else {
       diag.envs.forEach((e) =>
-        lines.push(`- ${e.name}（${e.id}）：总体 ${e.overall}，缺失项 ${e.items.filter((i) => i.status !== "pass").length}`)
+        lines.push(`- ${e.name}（${e.id}）：总体 ${e.overall}，缺失项 ${e.items.filter((i) => i.status === "fail" || i.status === "warn").length}`)
       );
     }
     lines.push("", "## 发现项");
@@ -211,7 +212,7 @@ export default function Dashboard() {
       const r = await api.startAll();
       // 访问地址由各服务卡片常驻展示，批量结果不再夹带链接
       setSnack({ open: true, msg: "全部启动 " + summarize(r), severity: "success" });
-      refreshAll();
+      refreshAll({ envForce: true });
     } catch (e) {
       setSnack({ open: true, msg: "启动失败：" + (e as Error).message, severity: "error" });
     } finally {
@@ -225,7 +226,7 @@ export default function Dashboard() {
     try {
       const r = await api.stopAll();
       setSnack({ open: true, msg: "全部停止 " + summarize(r), severity: "success" });
-      refreshAll();
+      refreshAll({ envForce: true });
     } catch (e) {
       setSnack({ open: true, msg: "停止失败：" + (e as Error).message, severity: "error" });
     } finally {
@@ -392,7 +393,7 @@ export default function Dashboard() {
 
       {error && <Alert severity="error">{error}（请确认运维后端已在 127.0.0.1:18721 运行）</Alert>}
 
-      {Object.values(envMap).some((r) => r.overall !== "pass") && (
+      {Object.values(envMap).some((r) => r.overall === "fail" || r.overall === "warn") && (
         <Alert severity="warning">
           部分服务的运行环境存在缺失，启动 / 构建可能失败。请进入「修复中心」按修复建议自行补齐依赖。
         </Alert>
@@ -460,10 +461,10 @@ export default function Dashboard() {
                         size="small"
                         variant="outlined"
                         label={`${e.name}：${
-                          e.overall === "pass" ? "满足" : e.overall === "warn" ? "警告" : "缺失"
+                          e.overall === "pass" ? "满足" : e.overall === "warn" ? "警告" : e.overall === "waiting" ? "等待上游" : "缺失"
                         }`}
                         color={
-                          e.overall === "pass" ? "success" : e.overall === "warn" ? "warning" : "error"
+                          e.overall === "pass" ? "success" : e.overall === "warn" ? "warning" : e.overall === "waiting" ? "info" : "error"
                         }
                       />
                     ))}

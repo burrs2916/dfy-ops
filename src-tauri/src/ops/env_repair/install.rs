@@ -2,16 +2,15 @@
 
 use std::sync::Arc;
 
-use super::{EnvCache, RepairState};
-#[cfg(target_os = "windows")]
-use crate::debug_log;
-#[cfg(target_os = "windows")]
-use super::{finish, JDK_DEFAULT_MAJOR, JDK_MANAGED_HOME};
 #[cfg(target_os = "windows")]
 use super::jdk::{ensure_user_path_entry, find_compatible, probe_home_version, set_user_java_home};
 #[cfg(target_os = "windows")]
 use super::uninstall::mysql_data_initialized;
-
+#[cfg(target_os = "windows")]
+use super::{finish, JDK_DEFAULT_MAJOR};
+use super::{EnvCache, RepairState};
+#[cfg(target_os = "windows")]
+use crate::debug_log;
 
 /// java 免安装版验证：主目录可探出版本且达到最低大版本要求。
 #[cfg(target_os = "windows")]
@@ -20,42 +19,11 @@ fn verify_java_home(home: &str, min_major: u32) -> Result<(u32, u32, u32), Strin
         format!("解压完成但 {home}\\bin\\java.exe 无法运行或无法识别版本，请确认安装包完整")
     })?;
     if maj < min_major {
-        return Err(format!("JDK 版本 {maj}.{min}.{pat} 低于要求的 {min_major}+，请更换安装包"));
+        return Err(format!(
+            "JDK 版本 {maj}.{min}.{pat} 低于要求的 {min_major}+，请更换安装包"
+        ));
     }
     Ok((maj, min, pat))
-}
-
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-/// Adoptium 官方二进制 zip（免安装版）——解压即用，不写 MSI 产品/注册表；
-/// 平台以「写用户级 JAVA_HOME + 平台内绝对路径调用」接管指向，卸载零残留。
-const ADOPTIUM_ZIP_URL: &str =
-    "https://api.adoptium.net/v3/binary/latest/{major}/ga/windows/x64/jre/hotspot/normal/eclipse";
-
-/// 启动 JDK 自动安装（仅 Windows 目标机）。
-/// 返回 Err 表示无法启动（已有任务在跑 / 平台不支持）。
-#[cfg(target_os = "windows")]
-pub fn start_jdk_install(
-    expected_major: u32,
-    env_cache: EnvCache,
-    state: Arc<RepairState>,
-) -> Result<(), String> {
-    {
-        let mut job = state.job.lock().unwrap();
-        if job.running {
-            return Err("已有修复任务在执行，请等待其完成".into());
-        }
-        job.running = true;
-        job.target = Some("java".into());
-        job.op = "install".into();
-        job.stage = "download".into();
-        job.ok = None;
-        job.error = None;
-        job.logs.clear();
-    }
-    tokio::spawn(async move {
-        run_install(state, expected_major, env_cache).await;
-    });
-    Ok(())
 }
 
 /// 通用修复任务：本地资源目录里的 MSI 静默安装（java/mysql/redis/vernemq）。
@@ -71,8 +39,7 @@ pub fn start_resource_install(
 ) -> Result<(), String> {
     // zip 兜底（dfy-spatial）：命令要等解压提取出安装程序才建得出来，此处先放行
     let pkg_lower = msi_path.to_lowercase();
-    let zip_exed =
-        target == "dfy-spatial" && pkg_lower.ends_with(".zip");
+    let zip_exed = target == "dfy-spatial" && pkg_lower.ends_with(".zip");
     if !zip_exed && crate::ops::resource::installer_command(target, &msi_path).is_none() {
         return Err(format!(
             "{} 没有预置的静默安装链路，请使用 AI 方案或手动安装",
@@ -112,125 +79,8 @@ pub fn start_resource_install(
     ))
 }
 
-/// 非 Windows 平台：dev 机不提供自动安装（交付平台是 Windows）。
-#[cfg(not(target_os = "windows"))]
-pub fn start_jdk_install(
-    _expected_major: u32,
-    _env_cache: EnvCache,
-    _state: Arc<RepairState>,
-) -> Result<(), String> {
-    Err("自动安装仅支持 Windows 目标机；当前平台请手动安装 Java 运行时".into())
-}
-
-/// Windows 安装流水线（在线兜底）：下载 Adoptium 免安装版 zip → 解压到平台目录
-/// → 写用户级 JAVA_HOME → 版本验证。全程无 UAC、无 MSI、无注册表产品残留。
-#[cfg(target_os = "windows")]
-async fn run_install(state: Arc<RepairState>, expected_major: u32, env_cache: EnvCache) {
-    state.log(format!(
-        "开始修复：目标 JDK {expected_major}+（Eclipse Temurin 免安装版，Adoptium 官方源）"
-    ));
-
-    // ===== 1. 下载 zip =====
-    state.patch(|j| j.stage = "download".into());
-    let url = ADOPTIUM_ZIP_URL.replace("{major}", &expected_major.to_string());
-    let zip = std::env::temp_dir().join(format!("dfy-ops-temurin{expected_major}-jre.zip"));
-    let dl = async {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(900))
-            .build()
-            .map_err(|e| format!("HTTP 客户端初始化失败：{e}"))?;
-        let resp = client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("下载失败（网络不可达？）：{e}"))?
-            .error_for_status()
-            .map_err(|e| format!("下载失败：{e}"))?;
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("下载中断：{e}"))?;
-        std::fs::write(&zip, &bytes).map_err(|e| format!("写入临时文件失败：{e}"))?;
-        Ok(bytes.len() as u64)
-    };
-    match dl.await {
-        Ok(size) => state.log(format!("安装包下载完成：{}（{} MB）", zip.display(), size / 1024 / 1024)),
-        Err(e) => {
-            finish(state, env_cache, false, e).await;
-            return;
-        }
-    }
-
-    // ===== 2. 解压 + 配置（免安装管线，与资源目录 zip 同链路） =====
-    state.patch(|j| j.stage = "extract".into());
-    // ===== 2. 清掉旧 JDK 再解压 =====
-    // 平台标准「C:\services\jdk 只有一套 JDK」（当前 JDK 17）：旧版本目录残留会让
-    // managed_java_home 命中旧版本，出现「装了新版本却启动旧的」的诡异现场
-    state.patch(|j| j.stage = "clean".into());
-    let old = std::path::Path::new(JDK_MANAGED_HOME);
-    if old.is_dir() {
-        state.log(format!("检测到旧 JDK 目录 {JDK_MANAGED_HOME}，先清除（平台目录只保留一套 JDK）"));
-        if let Err(e) = std::fs::remove_dir_all(old) {
-            // 清不掉多半是旧 JDK 正在被占用：带着残留解压只会新旧混杂，如实终止
-            finish(state, env_cache, false, format!("清除旧 JDK 目录失败（可能正被占用）：{e}")).await;
-            return;
-        }
-        state.log("旧 JDK 目录已清除");
-    }
-
-    state.log(format!("正在解压到 {JDK_MANAGED_HOME}…"));
-    let located = tokio::task::spawn_blocking(move || {
-        extract_zip(zip.to_str().unwrap_or_default(), JDK_MANAGED_HOME)
-            .and_then(|()| locate_home(std::path::Path::new(JDK_MANAGED_HOME), r"bin\java.exe"))
-    })
-    .await;
-    let home = match located {
-        Ok(Ok(h)) => {
-            state.log(format!("解压完成，JDK 主目录：{h}"));
-            h
-        }
-        Ok(Err(e)) => {
-            finish(state, env_cache, false, e).await;
-            return;
-        }
-        Err(e) => {
-            finish(state, env_cache, false, format!("解压任务异常：{e}")).await;
-            return;
-        }
-    };
-
-    state.patch(|j| j.stage = "configure".into());
-    let home_for_cfg = home.clone();
-    let cfg = tokio::task::spawn_blocking(move || configure_zip_target("java", &home_for_cfg)).await;
-    match cfg {
-        Ok(Ok(msg)) => state.log(msg),
-        Ok(Err(e)) => {
-            finish(state, env_cache, false, e).await;
-            return;
-        }
-        Err(e) => {
-            finish(state, env_cache, false, format!("配置任务异常：{e}")).await;
-            return;
-        }
-    }
-
-    // ===== 3. 版本验证（绝对路径直接探测） =====
-    state.patch(|j| j.stage = "verify".into());
-    let v = tokio::task::spawn_blocking(move || verify_java_home(&home, expected_major)).await;
-    match v {
-        Ok(Ok((maj, min, pat))) => {
-            state.log(format!("验证通过：JDK {maj}.{min}.{pat} 可用，JAVA_HOME 已指向平台免安装目录"));
-            state.log("提示：已开终端里的 JAVA_HOME 是旧值，重开终端后生效");
-            finish(state, env_cache, true, String::new()).await;
-        }
-        Ok(Err(e)) => {
-            finish(state, env_cache, false, e).await;
-        }
-        Err(e) => {
-            finish(state, env_cache, false, format!("验证任务异常：{e}")).await;
-        }
-    }
-}
+// 在线下载安装链路已整体移除（2026-12-09 定案：交付机无外网，一切安装包
+// 只从「设置 → 本地资源目录」取）。java 无本地包时由调用方给出放置指引。
 
 /// 把预置安装命令拆成 (程序, 参数串)：双引号开头取到闭合引号为程序（不含引号），
 /// 否则取首个空白前的 token。命令由 resource::installer_command 生成（非用户输入），
@@ -253,7 +103,7 @@ pub(crate) fn split_program_args(cmd: &str) -> (&str, &str) {
 }
 
 /// 本地资源包安装流水线（Windows）：UAC 提权静默安装（MSI 走 msiexec / EXE 走
-/// NSIS /S）→ 复探验证。与 run_install 的差异：安装包来自资源目录（离线），无需下载；
+/// NSIS /S）→ 复探验证。安装包只来自资源目录（全本地交付，无在线下载）；
 /// 验证仅 java 有可靠的注册表/目录扫描口径，其余目标以安装器退出码为准并提示重新检测。
 #[cfg(target_os = "windows")]
 async fn run_resource_install(
@@ -276,13 +126,12 @@ async fn run_resource_install(
         let dest = std::env::temp_dir().join("dfy-ops-spatial-extract");
         let _ = std::fs::remove_dir_all(&dest);
         let (zip_src, dest_s) = (msi_path.clone(), dest.to_string_lossy().to_string());
-        let extracted = tokio::task::spawn_blocking(
-            move || -> Result<Option<std::path::PathBuf>, String> {
+        let extracted =
+            tokio::task::spawn_blocking(move || -> Result<Option<std::path::PathBuf>, String> {
                 extract_zip(&zip_src, &dest_s)?;
                 Ok(find_install_exe(&dest))
-            },
-        )
-        .await;
+            })
+            .await;
         match extracted {
             Ok(Ok(Some(exe))) => {
                 state.log(format!("已提取安装程序：{}", exe.display()));
@@ -314,7 +163,13 @@ async fn run_resource_install(
     // 按首 token 拆 (程序, 参数串) 交给 Start-Process 的 -FilePath/-ArgumentList
     // （无 shell 解释层，无注入面）。
     let Some(cmd) = crate::ops::resource::installer_command(target, &msi_path) else {
-        finish(state, env_cache, false, "该目标没有预置的静默安装链路".into()).await;
+        finish(
+            state,
+            env_cache,
+            false,
+            "该目标没有预置的静默安装链路".into(),
+        )
+        .await;
         return;
     };
     let (program, args_part) = split_program_args(&cmd);
@@ -332,7 +187,9 @@ async fn run_resource_install(
         let ps = if args_part.is_empty() {
             format!("Start-Process -FilePath '{program}' -Verb RunAs -Wait")
         } else {
-            format!("Start-Process -FilePath '{program}' -ArgumentList '{args_part}' -Verb RunAs -Wait")
+            format!(
+                "Start-Process -FilePath '{program}' -ArgumentList '{args_part}' -Verb RunAs -Wait"
+            )
         };
         std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", &ps])
@@ -368,7 +225,10 @@ async fn run_resource_install(
     state.patch(|j| j.stage = "verify".into());
     if target == "java" {
         // java：注册表/目录扫描 + 绝对路径探测（新 PATH 对本进程不可见，不能靠 `java -version`）
-        let found = tokio::task::spawn_blocking(move || find_compatible(8)).await.ok().flatten();
+        let found = tokio::task::spawn_blocking(move || find_compatible(8))
+            .await
+            .ok()
+            .flatten();
         match found {
             Some(j) => {
                 state.log(format!(
@@ -452,17 +312,22 @@ fn flatten_top_level_dir(install_dir: &str) -> Result<(), String> {
     let dirs: Vec<_> = entries.iter().filter(|e| e.path().is_dir()).collect();
     if dirs.len() == 1 {
         let top = &dirs[0].path();
-        for item in std::fs::read_dir(top).map_err(|e| format!("读取顶层目录失败：{e}"))?.flatten() {
+        for item in std::fs::read_dir(top)
+            .map_err(|e| format!("读取顶层目录失败：{e}"))?
+            .flatten()
+        {
             let target = install_path.join(item.file_name());
-            std::fs::rename(item.path(), &target).or_else(|_| {
-                // rename 跨盘符或目标已存在时：先删目标再 rename
-                let _ = if target.is_dir() {
-                    std::fs::remove_dir_all(&target)
-                } else {
-                    std::fs::remove_file(&target)
-                };
-                std::fs::rename(item.path(), &target)
-            }).map_err(|e| format!("移动 {} 失败：{e}", item.path().display()))?;
+            std::fs::rename(item.path(), &target)
+                .or_else(|_| {
+                    // rename 跨盘符或目标已存在时：先删目标再 rename
+                    let _ = if target.is_dir() {
+                        std::fs::remove_dir_all(&target)
+                    } else {
+                        std::fs::remove_file(&target)
+                    };
+                    std::fs::rename(item.path(), &target)
+                })
+                .map_err(|e| format!("移动 {} 失败：{e}", item.path().display()))?;
         }
         std::fs::remove_dir_all(top).ok();
     }
@@ -488,15 +353,17 @@ fn relocate_home_contents(install_dir: &str, home: &str) -> Result<(), String> {
         .flatten()
     {
         let target = root.join(item.file_name());
-        std::fs::rename(item.path(), &target).or_else(|_| {
-            // rename 跨盘符或目标已存在时：先删目标再 rename（与 flatten 同语义）
-            let _ = if target.is_dir() {
-                std::fs::remove_dir_all(&target)
-            } else {
-                std::fs::remove_file(&target)
-            };
-            std::fs::rename(item.path(), &target)
-        }).map_err(|e| format!("移动 {} 失败：{e}", item.path().display()))?;
+        std::fs::rename(item.path(), &target)
+            .or_else(|_| {
+                // rename 跨盘符或目标已存在时：先删目标再 rename（与 flatten 同语义）
+                let _ = if target.is_dir() {
+                    std::fs::remove_dir_all(&target)
+                } else {
+                    std::fs::remove_file(&target)
+                };
+                std::fs::rename(item.path(), &target)
+            })
+            .map_err(|e| format!("移动 {} 失败：{e}", item.path().display()))?;
     }
     std::fs::remove_dir_all(home).ok();
     Ok(())
@@ -505,8 +372,9 @@ fn relocate_home_contents(install_dir: &str, home: &str) -> Result<(), String> {
 /// 默认 nginx.conf：反代 /admin-api → 后端 48085，root 指向 dfy-ui 构建产物。
 /// dfy-ui 路径从 registry 动态读取（避免硬编码，用户改过 installDir 也能跟上）。
 /// root = dfy-ui install_dir 根（安装管线已把 dist 内容搬平到根，index.html 在根上）。
+/// listen_port 由安装期预检给出（80 被 Windows 保留区间占用时自动换端口）。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn build_nginx_conf(nginx_home: &str) -> String {
+fn build_nginx_conf(nginx_home: &str, listen_port: u16) -> String {
     let nginx_home = nginx_home.replace('\\', "/");
     let dfy_ui_dist = crate::ops::registry::services()
         .into_iter()
@@ -538,7 +406,7 @@ http {{
     gzip_types text/plain text/css application/json application/javascript text/xml application/xml text/javascript image/svg+xml;
 
     server {{
-        listen       80;
+        listen       {listen_port};
         server_name  localhost;
 
         root  {dfy_ui_dist};
@@ -658,7 +526,9 @@ fn validate_and_reload(
             "WARN",
             "install",
             "nginx_conf_write",
-            &format!("nginx.exe 不存在（{exe}）：conf 已写入，待 Nginx 安装/启动后生效，跳过 -t 校验"),
+            &format!(
+                "nginx.exe 不存在（{exe}）：conf 已写入，待 Nginx 安装/启动后生效，跳过 -t 校验"
+            ),
         );
         return Ok(());
     }
@@ -816,7 +686,16 @@ pub fn start_zip_install(
         job.logs.clear();
     }
     tokio::spawn(async move {
-        run_zip_install(state, target, zip_path, install_dir, env_cache, procs, registry).await;
+        run_zip_install(
+            state,
+            target,
+            zip_path,
+            install_dir,
+            env_cache,
+            procs,
+            registry,
+        )
+        .await;
     });
     Ok(())
 }
@@ -1071,7 +950,9 @@ async fn run_edge_dir_install(
     env_cache: EnvCache,
 ) {
     let label = crate::ops::resource::target_label("edge-conductor");
-    state.log(format!("开始安装 {label}（程序目录/exe）：{resource_dir} → {install_dir}"));
+    state.log(format!(
+        "开始安装 {label}（程序目录/exe）：{resource_dir} → {install_dir}"
+    ));
     let Some(src) = find_edge_source(std::path::Path::new(&resource_dir)) else {
         finish(
             state,
@@ -1126,7 +1007,13 @@ async fn run_edge_dir_install(
                 return;
             }
             Err(e) => {
-                finish(state, env_cache, false, format!("清除旧安装目录任务异常：{e}")).await;
+                finish(
+                    state,
+                    env_cache,
+                    false,
+                    format!("清除旧安装目录任务异常：{e}"),
+                )
+                .await;
                 return;
             }
         }
@@ -1195,7 +1082,13 @@ async fn run_edge_dir_install(
             return;
         }
         Err(e) => {
-            finish(state, env_cache, false, format!("GreptimeDB 整合任务异常：{e}")).await;
+            finish(
+                state,
+                env_cache,
+                false,
+                format!("GreptimeDB 整合任务异常：{e}"),
+            )
+            .await;
             return;
         }
     }
@@ -1311,7 +1204,16 @@ pub fn start_jar_install(
         job.logs.clear();
     }
     tokio::spawn(async move {
-        run_jar_install(state, jar_path, install_dir, env_cache, ext_cfg, procs, registry).await;
+        run_jar_install(
+            state,
+            jar_path,
+            install_dir,
+            env_cache,
+            ext_cfg,
+            procs,
+            registry,
+        )
+        .await;
     });
     Ok(())
 }
@@ -1366,11 +1268,9 @@ async fn run_jar_install(
         let jp = jar_path.clone();
         let id = install_dir.clone();
         tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(&id)
-                .map_err(|e| format!("创建目录失败：{e}"))?;
+            std::fs::create_dir_all(&id).map_err(|e| format!("创建目录失败：{e}"))?;
             let dest = std::path::Path::new(&id).join("dfy-server.jar");
-            std::fs::copy(&jp, &dest)
-                .map_err(|e| format!("拷贝 jar 失败：{e}"))?;
+            std::fs::copy(&jp, &dest).map_err(|e| format!("拷贝 jar 失败：{e}"))?;
             Ok(())
         })
         .await
@@ -1569,10 +1469,15 @@ async fn run_jar_install(
             // MySQL/Redis；Java 未就绪时如实提示（resolve {java} 失败会带原因），
             // 不再让用户拿着「到服务运维启动」的提示找不到按钮。
             state.log("正在自动启动 DFY 后端（会先带起 MySQL / Redis 依赖）…");
-            let results = crate::ops::orchestrator::start_with_deps(&procs, &registry, "dfy-backend");
+            let results =
+                crate::ops::orchestrator::start_with_deps(&procs, &registry, "dfy-backend");
             for r in &results {
                 if !r.ok {
-                    state.log(format!("依赖启动失败：{} —— {}", r.id, r.error.clone().unwrap_or_default()));
+                    state.log(format!(
+                        "依赖启动失败：{} —— {}",
+                        r.id,
+                        r.error.clone().unwrap_or_default()
+                    ));
                 }
             }
             let backend_err = results
@@ -1580,7 +1485,9 @@ async fn run_jar_install(
                 .find(|r| r.id == "dfy-backend" && !r.ok)
                 .and_then(|r| r.error.clone());
             if let Some(e) = backend_err {
-                state.log(format!("DFY 后端自动启动失败：{e}——处理后到「已安装」页手动点「启动」"));
+                state.log(format!(
+                    "DFY 后端自动启动失败：{e}——处理后到「已安装」页手动点「启动」"
+                ));
                 // 真实报错现场在外部配置指定的启动日志里（stdout 尾部常为空），
                 // 把末尾原样带回任务日志，运维不用翻文件
                 let tail_dir = install_dir.clone();
@@ -1731,7 +1638,10 @@ pub fn runas_wait(exe: &str, args: &str) -> Result<(), String> {
         } else {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             Err(if err.is_empty() {
-                format!("命令执行失败（退出码 {:?}，可能用户在 UAC 中点了取消）", out.status.code())
+                format!(
+                    "命令执行失败（退出码 {:?}，可能用户在 UAC 中点了取消）",
+                    out.status.code()
+                )
             } else {
                 err
             })
@@ -1763,7 +1673,13 @@ fn check_jar_yaml(install_dir: &str) -> Result<Vec<String>, String> {
         "BOOT-INF/classes/application.yaml",
     ] {
         let out = std::process::Command::new("tar")
-            .args(["-xf", jar.to_str().unwrap_or_default(), member, "-C", tmp.to_str().unwrap_or_default()])
+            .args([
+                "-xf",
+                jar.to_str().unwrap_or_default(),
+                member,
+                "-C",
+                tmp.to_str().unwrap_or_default(),
+            ])
             .output()
             .map_err(|e| format!("执行 tar 失败：{e}"))?;
         if !out.status.success() {
@@ -1784,7 +1700,9 @@ fn check_jar_yaml(install_dir: &str) -> Result<Vec<String>, String> {
 #[cfg(target_os = "windows")]
 fn extract_zip(zip: &str, dest: &str) -> Result<(), String> {
     std::fs::create_dir_all(dest).map_err(|e| format!("创建目标目录失败：{e}"))?;
-    let tar = std::process::Command::new("tar").args(["-xf", zip, "-C", dest]).output();
+    let tar = std::process::Command::new("tar")
+        .args(["-xf", zip, "-C", dest])
+        .output();
     let tar_ok = matches!(&tar, Ok(o) if o.status.success());
     if !tar_ok {
         let ps = format!(
@@ -1811,7 +1729,9 @@ fn find_install_exe(root: &std::path::Path) -> Option<std::path::PathBuf> {
     let mut stack = vec![root.to_path_buf()];
     let mut exes: Vec<std::path::PathBuf> = Vec::new();
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
             if p.is_dir() {
@@ -1842,13 +1762,10 @@ fn find_install_exe(root: &std::path::Path) -> Option<std::path::PathBuf> {
         }
         s
     };
-    exes
-        .into_iter()
-        .filter(|p| score(p) >= 0)
-        .max_by_key(|p| {
-            let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-            (score(p), size)
-        })
+    exes.into_iter().filter(|p| score(p) >= 0).max_by_key(|p| {
+        let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        (score(p), size)
+    })
 }
 
 /// gateway-console 安装版清理：静态托管运行时只需要 dist/（Nginx :4200 直出）
@@ -1889,21 +1806,45 @@ fn prune_gateway_dev_files(root: &std::path::Path, zip_path: &str) -> (usize, Ve
     (removed, failed)
 }
 
-/// 解压后在目标目录里定位「程序主目录」：zip 可能带顶层目录（如
-/// mysql-8.0.42-winx64/），以标志二进制所在层为准。
+/// 解压后在目标目录里递归定位「程序主目录」：zip 可能带任意深度的顶层目录
+///（如 `dist-prod/dist/index.html`、`release/bundle/nsis/xxx.exe`）。
+/// 广度优先取**最浅**命中（一层子目录优先于更深的嵌套），深度上限 6 层——
+/// 2026-12-09 生产反馈：旧实现只搜两层，zip 多套一层目录就误报
+/// 「解压完成但未找到标志文件，请确认安装包内容完整」，冤枉了完整的安装包。
 #[cfg(target_os = "windows")]
 fn locate_home(dest: &std::path::Path, marker: &str) -> Result<String, String> {
-    if dest.join(marker).is_file() {
-        return Ok(dest.to_string_lossy().to_string());
-    }
-    if let Ok(entries) = std::fs::read_dir(dest) {
-        for e in entries.flatten() {
-            if e.path().is_dir() && e.path().join(marker).is_file() {
-                return Ok(e.path().to_string_lossy().to_string());
+    const MAX_DEPTH: u8 = 6;
+    // 真广度优先（FIFO）：按层下探，第一命中必是最浅层
+    let mut queue: std::collections::VecDeque<(std::path::PathBuf, u8)> =
+        std::collections::VecDeque::from([(dest.to_path_buf(), 0)]);
+    while let Some((dir, depth)) = queue.pop_front() {
+        if dir.join(marker).is_file() {
+            return Ok(dir.to_string_lossy().to_string());
+        }
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                if e.path().is_dir() {
+                    queue.push_back((e.path(), depth + 1));
+                }
             }
         }
     }
-    Err(format!("解压完成但未找到标志文件 {marker}，请确认安装包内容完整"))
+    // 失败时把实际顶层结构带回错误信息——「包内容完整吗」当场可判，不用再猜
+    let top = std::fs::read_dir(dest)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .take(8)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    Err(format!(
+        "解压完成但未找到标志文件 {marker}（顶层结构：{top}），请确认安装包内容完整"
+    ))
 }
 
 /// 写配置 + 初始化数据（mysql 初始化数据目录较慢，分钟级属正常）。
@@ -1922,12 +1863,24 @@ fn configure_zip_target(target: &str, home: &str) -> Result<String, String> {
             let mysqld = format!("{home}\\bin\\mysqld.exe");
             let out = std::process::Command::new(&mysqld)
                 // --defaults-file 必须是首个选项（mysqld 的解析要求）
-                .args([format!("--defaults-file={ini}").as_str(), "--initialize-insecure", "--console"])
+                .args([
+                    format!("--defaults-file={ini}").as_str(),
+                    "--initialize-insecure",
+                    "--console",
+                ])
                 .output()
                 .map_err(|e| format!("无法运行 mysqld.exe：{e}"))?;
             if !out.status.success() {
                 let err = String::from_utf8_lossy(&out.stderr);
-                let tail: String = err.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
+                let tail: String = err
+                    .lines()
+                    .rev()
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" | ");
                 return Err(format!("数据目录初始化失败：{tail}"));
             }
             Ok("已写入 my.ini 并初始化数据目录（root 空密码，装好后请尽快改密）".into())
@@ -1947,11 +1900,21 @@ fn configure_zip_target(target: &str, home: &str) -> Result<String, String> {
             // 运行时需要的 logs 目录（error.log/access.log 运行时创建，pid 也在这）
             std::fs::create_dir_all(format!("{home}\\logs"))
                 .map_err(|e| format!("创建 logs 目录失败：{e}"))?;
+            // 端口预检 + 自动换端口：80 被 Windows 保留区间/其他程序占用时
+            // 换到可用端口写进 conf（检测、健康、访问地址全链路读 conf 跟随）
+            let (listen, switched) = crate::ops::nginx_config::pick_listen_port();
             // 覆盖 zip 自带的默认 nginx.conf（它不包含我们的反代规则）
             let conf_path = format!("{home}\\conf\\nginx.conf");
-            std::fs::write(&conf_path, build_nginx_conf(home))
+            std::fs::write(&conf_path, build_nginx_conf(home, listen))
                 .map_err(|e| format!("写入 nginx.conf 失败：{e}"))?;
-            Ok("已拍平版本目录、创建 logs/、写入默认 nginx.conf（反代 /api → 48085）".into())
+            let switched_note = if switched {
+                format!("；80 端口不可用（被系统保留/占用），已自动改用 {listen}")
+            } else {
+                String::new()
+            };
+            Ok(format!(
+                "已拍平版本目录、创建 logs/、写入默认 nginx.conf（监听 {listen}，反代 /admin-api → 48085{switched_note}）"
+            ))
         }
         "dfy-ui" => {
             // dfy-ui dist zip 可能顶层是 dist/ 子目录 → 拍平（dist/ 里的内容移到 install_dir 根）
@@ -1966,7 +1929,8 @@ fn configure_zip_target(target: &str, home: &str) -> Result<String, String> {
                     .flatten()
                 {
                     let target = std::path::Path::new(home).join(item.file_name());
-                    std::fs::rename(item.path(), &target).map_err(|e| format!("移动 {} 失败：{e}", item.path().display()))?;
+                    std::fs::rename(item.path(), &target)
+                        .map_err(|e| format!("移动 {} 失败：{e}", item.path().display()))?;
                 }
                 std::fs::remove_dir_all(&dist_dir).ok();
             }
@@ -2054,12 +2018,17 @@ async fn run_zip_install(
 ) {
     let label = crate::ops::resource::target_label(target);
     let spec = service_spec(target);
-    state.log(format!("开始安装 {label}（免安装版）：{zip_path} → {install_dir}"));
+    state.log(format!(
+        "开始安装 {label}（免安装版）：{zip_path} → {install_dir}"
+    ));
 
     // ===== 重装检测：目标目录已存在 = 覆盖安装（重装）而非首装 =====
     // 留痕点：用户反馈"重装行为不符合预期"时，第一手证据就是这次安装到底是首装还是重装
     let reinstalling = std::path::Path::new(&install_dir).is_dir()
-        && std::fs::read_dir(&install_dir).map(|d| d.count()).unwrap_or(0) > 0;
+        && std::fs::read_dir(&install_dir)
+            .map(|d| d.count())
+            .unwrap_or(0)
+            > 0;
     if reinstalling {
         let busy = match target {
             "nginx" => crate::api::handlers_repair::image_running("nginx.exe"),
@@ -2067,7 +2036,9 @@ async fn run_zip_install(
             "redis" => crate::api::handlers_repair::image_running("redis-server.exe"),
             _ => false,
         };
-        state.log(format!("检测到 {label} 已有安装目录，本次为覆盖安装（重装）"));
+        state.log(format!(
+            "检测到 {label} 已有安装目录，本次为覆盖安装（重装）"
+        ));
         crate::debug_log::entry(
             crate::debug_log::APP_SCOPE,
             "INFO",
@@ -2084,10 +2055,18 @@ async fn run_zip_install(
     if target == "java" {
         let old = std::path::Path::new(&install_dir);
         if old.is_dir() {
-            state.log(format!("检测到旧 JDK 目录 {install_dir}，先清除（平台目录只保留一套 JDK）"));
+            state.log(format!(
+                "检测到旧 JDK 目录 {install_dir}，先清除（平台目录只保留一套 JDK）"
+            ));
             if let Err(e) = std::fs::remove_dir_all(old) {
                 // 清不掉多半是旧 JDK 正在被占用：带着残留解压只会新旧混杂，如实终止
-                finish(state, env_cache, false, format!("清除旧 JDK 目录失败（可能正被占用）：{e}")).await;
+                finish(
+                    state,
+                    env_cache,
+                    false,
+                    format!("清除旧 JDK 目录失败（可能正被占用）：{e}"),
+                )
+                .await;
                 return;
             }
             state.log("旧 JDK 目录已清除");
@@ -2133,7 +2112,13 @@ async fn run_zip_install(
                     return;
                 }
                 Err(e) => {
-                    finish(state, env_cache, false, format!("清除旧安装目录任务异常：{e}")).await;
+                    finish(
+                        state,
+                        env_cache,
+                        false,
+                        format!("清除旧安装目录任务异常：{e}"),
+                    )
+                    .await;
                     return;
                 }
             }
@@ -2159,7 +2144,13 @@ async fn run_zip_install(
         // gateway-console：源码工程 zip——package.json 找到即定位到家目录
         "gateway-console" => "package.json",
         _ => {
-            finish(state, env_cache, false, format!("{label} 没有免安装版（zip）安装管线")).await;
+            finish(
+                state,
+                env_cache,
+                false,
+                format!("{label} 没有免安装版（zip）安装管线"),
+            )
+            .await;
             return;
         }
     };
@@ -2197,10 +2188,14 @@ async fn run_zip_install(
     } else {
         None
     };
-    if matches!(target, "nginx" | "dfy-ui" | "edge-conductor" | "gateway-console") {
+    if matches!(
+        target,
+        "nginx" | "dfy-ui" | "edge-conductor" | "gateway-console"
+    ) {
         let home_was_root = home == install_dir;
         let idd = install_dir.clone();
-        let relocated = tokio::task::spawn_blocking(move || relocate_home_contents(&idd, &home)).await;
+        let relocated =
+            tokio::task::spawn_blocking(move || relocate_home_contents(&idd, &home)).await;
         match relocated {
             Ok(Ok(())) => {
                 if !home_was_root {
@@ -2281,7 +2276,13 @@ async fn run_zip_install(
                 return;
             }
             Err(e) => {
-                finish(state, env_cache, false, format!("GreptimeDB 整合任务异常：{e}")).await;
+                finish(
+                    state,
+                    env_cache,
+                    false,
+                    format!("GreptimeDB 整合任务异常：{e}"),
+                )
+                .await;
                 return;
             }
         }
@@ -2313,17 +2314,24 @@ async fn run_zip_install(
         let conf_path = format!("{home}\\conf\\nginx.conf");
         match std::fs::write(&conf_path, &saved) {
             Ok(()) => {
-                state.log("已保留你修改过的 nginx.conf（重置为默认请卸载后重装，或在配置面板手动改）");
+                state.log(
+                    "已保留你修改过的 nginx.conf（重置为默认请卸载后重装，或在配置面板手动改）",
+                );
                 crate::debug_log::entry(
                     crate::debug_log::APP_SCOPE,
                     "INFO",
                     "install",
                     "conf_preserve",
-                    &format!("target=nginx 重装保留用户配置（{conf_path}，{} 字节）", saved.len()),
+                    &format!(
+                        "target=nginx 重装保留用户配置（{conf_path}，{} 字节）",
+                        saved.len()
+                    ),
                 );
             }
             Err(e) => {
-                state.log(format!("恢复原 nginx.conf 失败（{e}），当前为默认配置，请到 Nginx 配置面板重新调整"));
+                state.log(format!(
+                    "恢复原 nginx.conf 失败（{e}），当前为默认配置，请到 Nginx 配置面板重新调整"
+                ));
                 crate::debug_log::entry(
                     crate::debug_log::APP_SCOPE,
                     "ERROR",
@@ -2345,10 +2353,9 @@ async fn run_zip_install(
             .map(|d| d.install_dir.clone())
             .unwrap_or_else(|| "C:/services/nginx".to_string());
         let idd = install_dir.clone();
-        let wired = tokio::task::spawn_blocking(move || {
-            integrate_nginx_gateway_console(&nginx_dir, &idd)
-        })
-        .await;
+        let wired =
+            tokio::task::spawn_blocking(move || integrate_nginx_gateway_console(&nginx_dir, &idd))
+                .await;
         match wired {
             Ok(Ok(msg)) => {
                 state.log(msg);
@@ -2372,7 +2379,13 @@ async fn run_zip_install(
                 return;
             }
             Err(e) => {
-                finish(state, env_cache, false, format!("Nginx 托管接入任务异常：{e}")).await;
+                finish(
+                    state,
+                    env_cache,
+                    false,
+                    format!("Nginx 托管接入任务异常：{e}"),
+                )
+                .await;
                 return;
             }
         }
@@ -2384,7 +2397,9 @@ async fn run_zip_install(
         if target == "nginx" {
             state.log("nginx 无需注册为 Windows 服务，将由平台进程管理器直接托管启停");
         } else {
-            state.log(format!("正在注册并启动 Windows 服务 {svc}… 请在 UAC 弹窗中点击「是」…"));
+            state.log(format!(
+                "正在注册并启动 Windows 服务 {svc}… 请在 UAC 弹窗中点击「是」…"
+            ));
             let reg = {
                 let home = home.clone();
                 let t = target;
@@ -2453,19 +2468,25 @@ async fn run_zip_install(
                 let results = crate::ops::orchestrator::start_with_deps(&procs, &registry, "nginx");
                 for r in &results {
                     if !r.ok {
-                        state.log(format!("自动启动失败：{}", r.error.clone().unwrap_or_default()));
+                        state.log(format!(
+                            "自动启动失败：{}",
+                            r.error.clone().unwrap_or_default()
+                        ));
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                 let running = crate::ops::env_repair::nginx_running();
+                let listen = crate::ops::nginx_config::site_port();
                 if running {
-                    state.log("Nginx 已自动启动并在后台运行（监听 80，反代 /admin-api/ → 48085）");
+                    state.log(format!(
+                        "Nginx 已自动启动并在后台运行（监听 {listen}，反代 /admin-api/ → 48085）"
+                    ));
                     crate::ops_events::record(
                         "installer",
                         "nginx",
                         "autostart",
                         true,
-                        "安装完成自动启动（常驻服务，监听 80）",
+                        &format!("安装完成自动启动（常驻服务，监听 {listen}）"),
                     );
                     debug_log::entry(
                         debug_log::APP_SCOPE,
@@ -2475,22 +2496,25 @@ async fn run_zip_install(
                         "自动启动成功（nginx.exe 常驻）",
                     );
                 } else {
-                    let tail = std::fs::read_to_string(format!("{}\\logs\\platform-spawn.log", install_dir.trim_end_matches('\\')))
-                        .map(|t| {
-                            let ls: Vec<&str> = t.lines().collect();
-                            let start = ls.len().saturating_sub(5);
-                            ls[start..].join(" | ")
-                        })
-                        .unwrap_or_default();
+                    let tail = std::fs::read_to_string(format!(
+                        "{}\\logs\\platform-spawn.log",
+                        install_dir.trim_end_matches('\\')
+                    ))
+                    .map(|t| {
+                        let ls: Vec<&str> = t.lines().collect();
+                        let start = ls.len().saturating_sub(5);
+                        ls[start..].join(" | ")
+                    })
+                    .unwrap_or_default();
                     state.log(format!(
-                        "Nginx 自动启动未就绪（可能 80 端口被占用）。可在修复中心点「启动」重试，失败原因会直接显示。日志：{tail}"
+                        "Nginx 自动启动未就绪（可能 {listen} 端口被占用）。可在修复中心点「启动」重试，失败原因会直接显示。日志：{tail}"
                     ));
                     crate::ops_events::record(
                         "installer",
                         "nginx",
                         "autostart",
                         false,
-                        &format!("自动启动未就绪（可能 80 端口被占用）。日志尾部：{tail}"),
+                        &format!("自动启动未就绪（可能 {listen} 端口被占用）。日志尾部：{tail}"),
                     );
                     debug_log::entry(
                         debug_log::APP_SCOPE,
@@ -2513,7 +2537,10 @@ async fn run_zip_install(
             let p = std::path::Path::new(&home_for_verify);
             let idx = p.join("index.html");
             if !idx.is_file() {
-                Err(format!("未找到 index.html：{}（解压后前端文件不完整）", idx.display()))
+                Err(format!(
+                    "未找到 index.html：{}（解压后前端文件不完整）",
+                    idx.display()
+                ))
             } else {
                 // dist 规模一并落日志：识别「装了但 zip 是空包/只有半包」
                 fn count(d: &std::path::Path, n: &mut u64, bytes: &mut u64, depth: u32) {
@@ -2685,7 +2712,10 @@ async fn run_zip_install(
             let mut bytes = 0u64;
             count(&p.join("dist"), &mut n, &mut bytes, 0);
             if n == 0 {
-                return Err(format!("dist 目录为空：{}（zip 内静态产物缺失）", p.join("dist").display()));
+                return Err(format!(
+                    "dist 目录为空：{}（zip 内静态产物缺失）",
+                    p.join("dist").display()
+                ));
             }
             // 托管通道复核（幂等自愈）：configure 之后若 nginx.conf 被覆盖/回滚，
             // verify 阶段再补一次——错误信息进任务失败日志，可直接定位
@@ -2748,10 +2778,15 @@ async fn run_zip_install(
     }
     let Some((svc, port)) = spec else {
         let home_for_verify = home.clone();
-        let v = tokio::task::spawn_blocking(move || verify_java_home(&home_for_verify, JDK_DEFAULT_MAJOR)).await;
+        let v = tokio::task::spawn_blocking(move || {
+            verify_java_home(&home_for_verify, JDK_DEFAULT_MAJOR)
+        })
+        .await;
         match v {
             Ok(Ok((maj, min, pat))) => {
-                state.log(format!("验证通过：JDK {maj}.{min}.{pat} 可用，JAVA_HOME 已指向 {home}"));
+                state.log(format!(
+                    "验证通过：JDK {maj}.{min}.{pat} 可用，JAVA_HOME 已指向 {home}"
+                ));
                 state.log("提示：已开终端里的 JAVA_HOME 是旧值，重开终端后生效");
                 finish(state, env_cache, true, String::new()).await;
             }
@@ -2831,13 +2866,23 @@ mod tests {
 
         assert_eq!(build_redis_conf(), "port 6379\nbind 0.0.0.0\n");
 
-        // nginx.conf 关键元素：反代 /api → 48085、监听 80、日志/pid 路径、root 指向 dfy-ui 根
-        let conf = build_nginx_conf(r"C:\services\nginx");
+        // nginx.conf 关键元素：反代 /api → 48085、监听端口参数化、日志/pid 路径、root 指向 dfy-ui 根
+        let conf = build_nginx_conf(r"C:\services\nginx", 80);
         assert!(conf.contains("listen       80;"));
+        // 80 被 Windows 保留区间占用时安装期自动换端口：listen 必须跟着参数走
+        let conf_alt = build_nginx_conf(r"C:\services\nginx", 8080);
+        assert!(conf_alt.contains("listen       8080;"));
+        assert!(
+            !conf_alt.contains("listen       80;"),
+            "换端口后不应残留 80"
+        );
         assert!(conf.contains("proxy_pass http://127.0.0.1:48085/admin-api/;"));
         assert!(conf.contains("C:/services/nginx/logs/error.log"));
         assert!(conf.contains("C:/services/nginx/logs/nginx.pid"));
-        assert!(conf.contains("try_files $uri $uri/ /index.html;"), "SPA 路由兜底必须存在");
+        assert!(
+            conf.contains("try_files $uri $uri/ /index.html;"),
+            "SPA 路由兜底必须存在"
+        );
         assert!(
             conf.contains("root  C:/services/dfy-ui-admin-vue3-master;"),
             "root 必须指向 dfy-ui 安装根（dist 内容已搬平）: {conf}"
@@ -2879,7 +2924,10 @@ mod tests {
 
         // 幂等：已是最新 → 不动、不产生新备份
         let msg2 = ensure_fresh_edge_config(&cfg).unwrap();
-        assert!(msg2.contains("已是平台最新"), "已是最新不应重复重置: {msg2}");
+        assert!(
+            msg2.contains("已是平台最新"),
+            "已是最新不应重复重置: {msg2}"
+        );
         assert_eq!(baks(&dir), 1, "幂等运行不应新增备份");
 
         // 缺失 → 生成最新模板
@@ -2915,10 +2963,22 @@ mod tests {
             now.contains("C:/services/gateway-console/dist"),
             "root 必须指向安装根/dist: {now}"
         );
-        assert!(now.contains("proxy_pass http://127.0.0.1:8084;"), "/api 反代 8084: {now}");
-        assert!(now.contains("proxy_pass http://127.0.0.1:48085;"), "/admin-api 反代 48085: {now}");
-        assert!(now.contains("proxy_pass http://127.0.0.1:8085;"), "/ws 反代 8085: {now}");
-        assert!(now.contains("try_files $uri $uri/ /index.html;"), "SPA 路由兜底: {now}");
+        assert!(
+            now.contains("proxy_pass http://127.0.0.1:8084;"),
+            "/api 反代 8084: {now}"
+        );
+        assert!(
+            now.contains("proxy_pass http://127.0.0.1:48085;"),
+            "/admin-api 反代 48085: {now}"
+        );
+        assert!(
+            now.contains("proxy_pass http://127.0.0.1:8085;"),
+            "/ws 反代 8085: {now}"
+        );
+        assert!(
+            now.contains("try_files $uri $uri/ /index.html;"),
+            "SPA 路由兜底: {now}"
+        );
         assert!(now.contains("listen 80;"), "原有 80 站点必须保留: {now}");
 
         // 幂等：内容未变则不重写（updated == original 快路径）
@@ -2930,7 +2990,10 @@ mod tests {
         let rmsg = remove_nginx_gateway_console(nginx_dir).unwrap();
         assert!(rmsg.contains("移除") || rmsg.contains("摘除"), "{rmsg}");
         let restored = std::fs::read_to_string(&conf).unwrap();
-        assert_eq!(restored, original, "摘除后必须还原原配置（不多空行/不丢内容）");
+        assert_eq!(
+            restored, original,
+            "摘除后必须还原原配置（不多空行/不丢内容）"
+        );
 
         // 再摘一次：无配置时是幂等 Ok
         let again2 = remove_nginx_gateway_console(nginx_dir).unwrap();
@@ -2939,7 +3002,10 @@ mod tests {
         // conf 不存在 → Err 并指引先装 Nginx（不是静默成功）
         let missing = base.join("no-such");
         let err = integrate_nginx_gateway_console(missing.to_str().unwrap(), home).unwrap_err();
-        assert!(err.contains("先在修复中心安装 Nginx"), "错误必须可执行: {err}");
+        assert!(
+            err.contains("先在修复中心安装 Nginx"),
+            "错误必须可执行: {err}"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2959,14 +3025,21 @@ mod tests {
 
         relocate_home_contents(install_dir.to_str().unwrap(), home.to_str().unwrap()).unwrap();
 
-        assert!(install_dir.join("nginx.exe").is_file(), "nginx.exe 必须落在安装根");
+        assert!(
+            install_dir.join("nginx.exe").is_file(),
+            "nginx.exe 必须落在安装根"
+        );
         assert!(install_dir.join("conf/nginx.conf").is_file());
         assert!(install_dir.join("logs").is_dir());
         assert!(!home.exists(), "搬平后版本子目录应被删除");
 
         // 同目录幂等：home == install_dir 时直接 Ok 不动文件
-        relocate_home_contents(install_dir.to_str().unwrap(), install_dir.to_str().unwrap()).unwrap();
-        assert!(install_dir.join("nginx.exe").is_file(), "幂等调用不得破坏已有文件");
+        relocate_home_contents(install_dir.to_str().unwrap(), install_dir.to_str().unwrap())
+            .unwrap();
+        assert!(
+            install_dir.join("nginx.exe").is_file(),
+            "幂等调用不得破坏已有文件"
+        );
 
         std::fs::remove_dir_all(&base).ok();
     }
@@ -2978,7 +3051,14 @@ mod tests {
         let base = std::env::temp_dir().join(format!("dfy-ops-gw-prune-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         // 模拟「打包时没过滤干净」的安装目录：doc/src/锁文件/配置全混进来了
-        for d in ["dist/assets", "src/app", "doc/实施文档", "node_modules/x", ".angular/cache", "public"] {
+        for d in [
+            "dist/assets",
+            "src/app",
+            "doc/实施文档",
+            "node_modules/x",
+            ".angular/cache",
+            "public",
+        ] {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }
         for f in [
@@ -3002,9 +3082,15 @@ mod tests {
         assert!(failed.is_empty(), "不应有清理失败项: {failed:?}");
 
         // 白名单：运行必需必须还在
-        assert!(base.join("dist/index.html").is_file(), "dist/ 是 Nginx 直出内容，必须保留");
+        assert!(
+            base.join("dist/index.html").is_file(),
+            "dist/ 是 Nginx 直出内容，必须保留"
+        );
         assert!(base.join("dist/assets").is_dir(), "dist 子内容必须整棵保留");
-        assert!(base.join("package.json").is_file(), "package.json 是安装标记+定位标志，必须保留");
+        assert!(
+            base.join("package.json").is_file(),
+            "package.json 是安装标记+定位标志，必须保留"
+        );
         assert!(zip_inside.is_file(), "安装目录内的 zip 必须受保护");
 
         // 黑名单：开发资产必须一个不剩

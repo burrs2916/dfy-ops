@@ -16,6 +16,7 @@ import DeleteSweepIcon from "@mui/icons-material/DeleteSweep";
 import HistoryIcon from "@mui/icons-material/History";
 import RefreshIcon from "@mui/icons-material/Refresh";
 import { api } from "../api";
+import { useOpsStore } from "../store";
 import type { OpsEventItem } from "../types";
 import { MONO_STACK } from "../theme";
 import { TARGET_LABEL } from "../pages/envcheck/shared";
@@ -54,6 +55,8 @@ export default function OpsEventTimeline({
   const [page, setPage] = useState(0);
   /** 清空按钮二段确认：第一次点进入待确认态，再点才真清空 */
   const [clearArmed, setClearArmed] = useState(false);
+  /** 全局事件信号：安装/卸载任务结束时 store 递增，时间轴立即重取（事件不漏看） */
+  const eventBump = useOpsStore((s) => s.eventBump);
 
   const load = useCallback(async () => {
     try {
@@ -66,7 +69,7 @@ export default function OpsEventTimeline({
 
   useEffect(() => {
     void load();
-  }, [load, refreshKey]);
+  }, [load, refreshKey, eventBump]);
 
   // 翻页越界校正（删除/清空后总页数变小）
   const scoped = target ? (events ?? []).filter((e) => e.target === target) : events ?? [];

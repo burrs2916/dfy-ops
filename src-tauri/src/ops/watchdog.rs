@@ -39,9 +39,17 @@ pub fn spawn(procs: Arc<ProcManager>, defs: Vec<ServiceDef>, interval_secs: u64)
 
 fn run_loop(procs: Arc<ProcManager>, defs: Vec<ServiceDef>, interval: Duration) {
     let mut last_attempt: HashMap<String, Instant> = HashMap::new();
+    // 连续拉起计数（日志降噪）：crash-loop 每 30s 一轮，全量日志会刷屏——
+    // 2026-12-09 生产日志实测：nginx 起不来 10 分钟刷了 368 行同款退出日志，
+    // 真正的根因（80 端口被保留）被淹没。首跳与每 10 次记一条全量，其余降为 debug。
+    let mut consecutive: HashMap<String, u32> = HashMap::new();
     loop {
         std::thread::sleep(interval);
-        for id in procs.keepalive_candidates() {
+        let candidates = procs.keepalive_candidates();
+        // 复位时机放在每轮开头：上一轮已恢复（整轮都不在掉线名单）的服务清零，
+        // 下次崩溃重新从 1 记；持续 crash-loop 的服务计数跨轮累加，日志保持安静
+        consecutive.retain(|id, _| candidates.iter().any(|c| c == id));
+        for id in candidates {
             let Some(def) = defs.iter().find(|d| d.id == id) else {
                 continue;
             };
@@ -53,7 +61,20 @@ fn run_loop(procs: Arc<ProcManager>, defs: Vec<ServiceDef>, interval: Duration) 
                 tracing::debug!("服务 {id} 在保活冷却期内，暂不重启");
                 continue;
             }
-            tracing::warn!("受管常驻服务 {id} 进程已退出，自动拉起（保活）");
+            let n = consecutive.entry(id.clone()).or_insert(0);
+            *n += 1;
+            let count = *n;
+            // 只有「连续第 1 次」与「每 10 次」记全量（含事件时间轴），中间只留 debug
+            let verbose = count == 1 || count % 10 == 0;
+            if verbose {
+                tracing::warn!(
+                    "受管常驻服务 {id} 进程已退出（连续第 {count} 次），自动拉起（保活）"
+                );
+            } else {
+                tracing::debug!(
+                    "受管常驻服务 {id} 进程已退出（连续第 {count} 次），自动拉起（保活）"
+                );
+            }
             last_attempt.insert(id.clone(), Instant::now());
             // 拉起结果落 debug.log（scope=Watchdog）+ ops-events.jsonl（actor=watchdog）：
             // start() 内部已有 Proc scope 日志，这里补「为什么会被拉起」的上下文与审计
@@ -65,18 +86,34 @@ fn run_loop(procs: Arc<ProcManager>, defs: Vec<ServiceDef>, interval: Duration) 
                         .last_exit_code(&id)
                         .map(|c| format!("exit={c}"))
                         .unwrap_or_else(|| "exit=未知".to_string());
-                    let tail = ProcManager::spawn_log_tail(&def.install_dir, 20).join(" | ");
-                    crate::debug_log::entry(
-                        WATCHDOG_SCOPE,
-                        "WARN",
-                        "keepalive",
-                        "restart",
-                        &format!(
-                            "服务 {id} 进程已退出（{exit_note}），已自动拉起（run_cmd={}，输出尾部：{tail}）",
-                            def.run_cmd
-                        ),
-                    );
-                    crate::ops_events::record("watchdog", &id, "autostart", true, &format!("进程退出（{exit_note}），看门狗自动拉起"));
+                    if verbose {
+                        let tail = ProcManager::spawn_log_tail(&def.install_dir, 20).join(" | ");
+                        crate::debug_log::entry(
+                            WATCHDOG_SCOPE,
+                            "WARN",
+                            "keepalive",
+                            "restart",
+                            &format!(
+                                "服务 {id} 进程已退出（{exit_note}，连续第 {count} 次），已自动拉起（run_cmd={}，输出尾部：{tail}）",
+                                def.run_cmd
+                            ),
+                        );
+                        crate::ops_events::record(
+                            "watchdog",
+                            &id,
+                            "autostart",
+                            true,
+                            &format!("进程退出（{exit_note}，连续第 {count} 次），看门狗自动拉起"),
+                        );
+                    } else {
+                        crate::debug_log::entry(
+                            WATCHDOG_SCOPE,
+                            "DEBUG",
+                            "keepalive",
+                            "restart",
+                            &format!("服务 {id} 进程已退出（{exit_note}，连续第 {count} 次），已自动拉起"),
+                        );
+                    }
                 }
                 Err(e) => {
                     crate::debug_log::entry(
@@ -84,11 +121,19 @@ fn run_loop(procs: Arc<ProcManager>, defs: Vec<ServiceDef>, interval: Duration) 
                         "ERROR",
                         "keepalive",
                         "restart_failed",
-                        &format!("服务 {id} 自动拉起失败：{e}"),
+                        &format!("服务 {id} 自动拉起失败（连续第 {count} 次）：{e}"),
                     );
-                    crate::ops_events::record("watchdog", &id, "autostart", false, &format!("自动拉起失败：{e}"));
+                    crate::ops_events::record(
+                        "watchdog",
+                        &id,
+                        "autostart",
+                        false,
+                        &format!("自动拉起失败：{e}"),
+                    );
                 }
             }
+            // 拉起成功但进程秒退：下一轮它仍在掉线名单，计数继续累加；
+            // 稳定运行则下一轮开头复位——见循环顶部 retain
         }
     }
 }
