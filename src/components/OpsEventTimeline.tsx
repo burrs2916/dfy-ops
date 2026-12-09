@@ -28,6 +28,7 @@ const ACTION_LABEL: Record<string, string> = {
   install: "安装",
   uninstall: "卸载",
   autostart: "自动启动",
+  notice: "提示",
 };
 
 /** 发起者中文名 */

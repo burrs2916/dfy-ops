@@ -301,40 +301,6 @@ fn build_redis_conf() -> String {
     "port 6379\nbind 0.0.0.0\n".to_string()
 }
 
-/// nginx zip 有顶层 `nginx-x.y.z/` 版本目录，需拍平到 install_dir 根，
-/// 否则 -p 参数必须带版本号，升级时路径全变。
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn flatten_top_level_dir(install_dir: &str) -> Result<(), String> {
-    let install_path = std::path::Path::new(install_dir);
-    let entries: Vec<_> = std::fs::read_dir(install_path)
-        .map_err(|e| format!("读取安装目录失败：{e}"))?
-        .flatten()
-        .collect();
-    let dirs: Vec<_> = entries.iter().filter(|e| e.path().is_dir()).collect();
-    if dirs.len() == 1 {
-        let top = &dirs[0].path();
-        for item in std::fs::read_dir(top)
-            .map_err(|e| format!("读取顶层目录失败：{e}"))?
-            .flatten()
-        {
-            let target = install_path.join(item.file_name());
-            std::fs::rename(item.path(), &target)
-                .or_else(|_| {
-                    // rename 跨盘符或目标已存在时：先删目标再 rename
-                    let _ = if target.is_dir() {
-                        std::fs::remove_dir_all(&target)
-                    } else {
-                        std::fs::remove_file(&target)
-                    };
-                    std::fs::rename(item.path(), &target)
-                })
-                .map_err(|e| format!("移动 {} 失败：{e}", item.path().display()))?;
-        }
-        std::fs::remove_dir_all(top).ok();
-    }
-    Ok(())
-}
-
 /// 把 locate_home 找到的程序目录内容整体搬平到 install_dir 根（同盘 rename，秒级完成），
 /// 返回归一后的程序目录（= install_dir）。
 ///
@@ -1721,7 +1687,7 @@ fn extract_zip(zip_path: &str, dest: &str) -> Result<Vec<String>, String> {
                 .find(|s| !s.is_empty())
                 .unwrap_or_default()
                 .to_string();
-            if !first.is_empty() && !top.iter().any(|x| *x == first) {
+            if !first.is_empty() && !top.contains(&first) {
                 top.push(first);
             }
         }
@@ -1960,8 +1926,8 @@ fn configure_zip_target(target: &str, home: &str) -> Result<String, String> {
             }
         }
         "nginx" => {
-            // nginx zip 顶层带版本目录，先拍平
-            flatten_top_level_dir(home)?;
+            // 顶层版本目录已由解压后的搬平（relocate）归一到根，此处绝不能再拍一次：
+            // 安装根恰好只有 conf/ 一个目录时会把 conf 内容错误上移，nginx 布局即毁
             // 运行时需要的 logs 目录（error.log/access.log 运行时创建，pid 也在这）
             std::fs::create_dir_all(format!("{home}\\logs"))
                 .map_err(|e| format!("创建 logs 目录失败：{e}"))?;
@@ -1982,10 +1948,10 @@ fn configure_zip_target(target: &str, home: &str) -> Result<String, String> {
             ))
         }
         "dfy-ui" => {
-            // dfy-ui dist zip 可能顶层是 dist/ 子目录 → 拍平（dist/ 里的内容移到 install_dir 根）
-            // 也可能直接是 index.html + assets/ → 不需要拍平
-            flatten_top_level_dir(home)?;
-            // 再检查一遍是否有残留 dist/（用户 zip 结构可能是 dist/dist/ 这种嵌套）
+            // 顶层 dist/ 包裹已由解压后的搬平（relocate）归一到根——此处绝不能再拍：
+            // 安装根只有 assets/ 一个目录时（Vite 构建常见布局）会把 assets 内容
+            // 错误上移，index.html 的 /assets/ 引用全部 404（2026-12-09 修复）
+            // 只清理搬平后仍残留的嵌套 dist/（zip 结构 dist/dist/ 这种）
             let dist_dir = std::path::Path::new(home).join("dist");
             if dist_dir.is_dir() {
                 // 还有 dist/，把里面内容再拍一次
@@ -2113,6 +2079,16 @@ async fn run_zip_install(
         );
     }
 
+    // nginx 重装的用户配置保护：必须在解压之前读进内存——zip 若为平铺结构
+    // （conf/ 在顶层），解压会直接覆盖 install_dir\conf\nginx.conf，解压后再
+    // 读到的已是 zip 默认配置，「保留用户配置」就成了空话（2026-12-09 修复：
+    // 读取时机原先在解压之后，平铺包下保护必然失效）。
+    let user_nginx_conf: Option<String> = if target == "nginx" && reinstalling {
+        std::fs::read_to_string(format!("{install_dir}\\conf\\nginx.conf")).ok()
+    } else {
+        None
+    };
+
     // ===== 解压 + 定位主目录 =====
     state.patch(|j| j.stage = "extract".into());
     // java 免安装版：解压前清掉旧 JDK——平台目录只保留一套 JDK（标准 JDK 17），
@@ -2137,11 +2113,14 @@ async fn run_zip_install(
             state.log("旧 JDK 目录已清除");
         }
     }
-    // edge-conductor：部署即全新安装（2026-11-11 定案）——解压前清空旧安装目录
-    //（旧程序、旧数据、旧配置一并清除，config.toml 随后按平台最新模板重新生成）。
-    // 没有这一步：CI zip 只有 exe 不带 config.toml，旧 config.toml 幸存 → configure
-    // 命中「已就位」跳过写入，新版本永远带着旧地址跑（VerneMQ 127.0.0.1 连接被拒事故）
-    if target == "edge-conductor" {
+    // 部署即全新安装（2026-11-11 edge-conductor 定案；2026-12-09 扩到静态站）——
+    // 解压前清空旧安装目录：
+    // - edge-conductor：旧程序/旧数据/旧配置一并清除（没有这一步：CI zip 只有 exe
+    //   不带 config.toml，旧配置幸存 → 新版本永远带着旧地址跑，VerneMQ 被拒事故）
+    // - dfy-ui / gateway-console：旧静态内容残留会被部署判定/修复中心探测当成
+    //   「已部署」，安装失败后照样报运行中——清空后失败即缺失，检测与安装结果
+    //   完全对应（2026-12-09 生产定案：dfy-ui 安装失败却全绿的事故现场）
+    if matches!(target, "edge-conductor" | "dfy-ui" | "gateway-console") {
         let old = std::path::Path::new(&install_dir);
         // 护源防护：安装包本身在安装目录内时跳过清空（极端配置下清空会销毁 zip，
         // 解压必然失败——与其失败丢源，不如跳过清空按覆盖更新走，只留痕说明）
@@ -2155,7 +2134,7 @@ async fn run_zip_install(
             state.log("安装包位于安装目录内，跳过清空（防止销毁安装源），按覆盖更新处理");
         } else if old.is_dir() && std::fs::read_dir(old).map(|d| d.count()).unwrap_or(0) > 0 {
             state.log(format!(
-                "检测到旧版 {label} 安装目录，先清空（部署即全新安装：旧程序/旧数据/旧配置一并清除）"
+                "检测到旧版 {label} 安装目录，先清空（全新安装：旧内容一并清除，杜绝残留混入新版本或掩盖安装失败）"
             ));
             let clear_dir = install_dir.clone();
             let cleared = tokio::task::spawn_blocking(move || {
@@ -2171,7 +2150,7 @@ async fn run_zip_install(
                         state,
                         env_cache,
                         false,
-                        format!("{e}——请先在「服务总览」停止边缘计算，关闭占用后重试"),
+                        format!("{e}——请先在「服务总览」停止该服务并关闭文件占用后重试"),
                     )
                     .await;
                     return;
@@ -2255,13 +2234,7 @@ async fn run_zip_install(
     // zip 顶层版本目录（nginx-x.y.z/、dist/）会把关键文件埋进子目录，而探测、
     // registry requires、nginx root 全按 install_dir 根解析——不搬平就会出现
     // 「安装完成但待安装状态不更新」。搬平后 home 归一为 install_dir。
-    // 重装保护：搬平是同名覆盖，会把用户在配置面板改过的 nginx.conf 冲回默认版，
-    // 先把现有配置读进内存，搬平+写默认配置之后再恢复。
-    let user_nginx_conf: Option<String> = if target == "nginx" && reinstalling {
-        std::fs::read_to_string(format!("{install_dir}\\conf\\nginx.conf")).ok()
-    } else {
-        None
-    };
+    // （nginx 用户配置的内存副本 user_nginx_conf 在解压前已读取，见上方）
     if matches!(
         target,
         "nginx" | "dfy-ui" | "edge-conductor" | "gateway-console"

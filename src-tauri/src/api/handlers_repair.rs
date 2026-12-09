@@ -2860,10 +2860,13 @@ pub async fn uninstall(
     ) {
         Ok(()) => {
             for n in &notices {
+                // action=notice 而非 uninstall：这是卸载前的影响提示，不是卸载
+                // 结果——以 uninstall(ok=true) 落库会被检测当成「已卸载成功」，
+                // 把真实安装状态（含安装失败）从报告里吞掉（2026-12-09 定案）
                 crate::ops_events::record(
                     "user",
                     target,
-                    "uninstall",
+                    "notice",
                     true,
                     &format!("影响提示：{n}"),
                 );

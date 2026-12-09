@@ -309,6 +309,23 @@ mod tests {
             "卸载后不得再报安装成功"
         );
 
+        // 卸载发起时落库的「影响提示」事件（action=notice）不是卸载结果——
+        // 若被当成 uninstall(ok=true)，安装状态会被凭空吞掉（回归点）
+        let p = write_events(
+            &dir,
+            &[
+                &ev("2026-12-09 17:05:00", "install", true),
+                &ev("2026-12-09 18:00:00", "notice", true),
+            ],
+        );
+        assert!(
+            matches!(
+                last_install_state_in(&p, "dfy-ui"),
+                Some(LastInstall::Success { .. })
+            ),
+            "notice 提示事件不得吞掉安装状态"
+        );
+
         // 其他 target 的事件不串（gateway-console 的失败不影响 dfy-ui）
         let other = serde_json::json!({
             "id": "x", "ts": "2026-12-09 19:00:00", "actor": "installer",
