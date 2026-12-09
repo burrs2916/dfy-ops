@@ -89,6 +89,65 @@ pub struct OpsEvent {
     pub detail: String,
 }
 
+/// 最近一次安装任务的结论（环境检测用，与修复状态同一事实源）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum LastInstall {
+    /// 最近一次 install 成功
+    Success { ts: String },
+    /// 最近一次 install 失败（携带时间与原因）
+    Failed { ts: String, detail: String },
+    /// 安装之后又成功卸载（环境缺失由 requires/端口检查项如实表达）
+    Uninstalled { ts: String },
+}
+
+/// 最近安装任务结论——检测与修复状态完全对应的强制入口
+///（2026-12-09 用户定案：安装失败绝不允许被端口/旧安装残留掩盖成「满足」，
+/// dfy-ui 生产实测：解压失败但旧 index.html + nginx:80 都在，报告却全绿）。
+pub fn last_install_state(target: &str) -> Option<LastInstall> {
+    let p = path()?;
+    last_install_state_in(p, target)
+}
+
+/// 同 `last_install_state`，路径显式传入（单元测试用临时文件，不碰全局 OnceLock）。
+fn last_install_state_in(p: &std::path::Path, target: &str) -> Option<LastInstall> {
+    let text = std::fs::read_to_string(p).ok()?;
+    let mut install: Option<(String, bool, String)> = None; // (ts, ok, detail)
+    let mut uninstall: Option<String> = None; // ts
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v["target"].as_str() != Some(target) {
+            continue;
+        }
+        match v["action"].as_str() {
+            Some("install") => {
+                install = Some((
+                    v["ts"].as_str().unwrap_or_default().to_string(),
+                    v["ok"].as_bool().unwrap_or(false),
+                    v["detail"].as_str().unwrap_or_default().to_string(),
+                ));
+            }
+            Some("uninstall") if v["ok"].as_bool().unwrap_or(false) => {
+                uninstall = Some(v["ts"].as_str().unwrap_or_default().to_string());
+            }
+            _ => {}
+        }
+    }
+    let (ts, ok, detail) = install?;
+    // 时间格式统一为 "%Y-%m-%d %H:%M:%S"，字符串比较即时间先后
+    if uninstall.as_deref().is_some_and(|u| u > ts.as_str()) {
+        return Some(LastInstall::Uninstalled {
+            ts: uninstall.unwrap(),
+        });
+    }
+    Some(if ok {
+        LastInstall::Success { ts }
+    } else {
+        LastInstall::Failed { ts, detail }
+    })
+}
+
 /// 读最近 `limit` 条事件（时间倒序：最新在前）。
 pub fn recent(limit: usize) -> Vec<OpsEvent> {
     let Some(p) = path() else { return Vec::new() };
@@ -180,5 +239,95 @@ pub fn remove(id: &str) -> bool {
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_events(dir: &std::path::Path, lines: &[&str]) -> std::path::PathBuf {
+        let p = dir.join("ops-events-test.jsonl");
+        std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+        p
+    }
+
+    fn ev(ts: &str, action: &str, ok: bool) -> String {
+        serde_json::json!({
+            "id": format!("{ts}-0"), "ts": ts, "actor": "installer",
+            "target": "dfy-ui", "action": action, "ok": ok, "detail": "d"
+        })
+        .to_string()
+    }
+
+    /// 检测事实源时序：安装失败 → Failed；重装成功覆盖 → Success；
+    /// 之后卸载成功 → Uninstalled（缺失交给 requires/端口表达）。
+    #[test]
+    fn last_install_state_follows_task_order() {
+        let dir = std::env::temp_dir().join(format!("dfy-ops-events-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 只有一次失败安装
+        let p = write_events(&dir, &[&ev("2026-12-09 16:42:39", "install", false)]);
+        assert!(
+            matches!(
+                last_install_state_in(&p, "dfy-ui"),
+                Some(LastInstall::Failed { .. })
+            ),
+            "安装失败必须被检测到"
+        );
+
+        // 失败后重装成功 → 覆盖为成功
+        let p = write_events(
+            &dir,
+            &[
+                &ev("2026-12-09 16:42:39", "install", false),
+                &ev("2026-12-09 17:05:00", "install", true),
+            ],
+        );
+        assert!(
+            matches!(
+                last_install_state_in(&p, "dfy-ui"),
+                Some(LastInstall::Success { .. })
+            ),
+            "重装成功后必须转绿"
+        );
+
+        // 成功安装后又卸载 → Uninstalled（不报「最近安装成功」误导）
+        let p = write_events(
+            &dir,
+            &[
+                &ev("2026-12-09 17:05:00", "install", true),
+                &ev("2026-12-09 18:00:00", "uninstall", true),
+            ],
+        );
+        assert!(
+            matches!(
+                last_install_state_in(&p, "dfy-ui"),
+                Some(LastInstall::Uninstalled { .. })
+            ),
+            "卸载后不得再报安装成功"
+        );
+
+        // 其他 target 的事件不串（gateway-console 的失败不影响 dfy-ui）
+        let other = serde_json::json!({
+            "id": "x", "ts": "2026-12-09 19:00:00", "actor": "installer",
+            "target": "gateway-console", "action": "install", "ok": false, "detail": "d"
+        })
+        .to_string();
+        let p = write_events(&dir, &[&ev("2026-12-09 17:05:00", "install", true), &other]);
+        assert!(
+            matches!(
+                last_install_state_in(&p, "dfy-ui"),
+                Some(LastInstall::Success { .. })
+            ),
+            "不同 target 的安装事件不得串台"
+        );
+
+        // 无事件 → None
+        let p = write_events(&dir, &[]);
+        assert!(last_install_state_in(&p, "dfy-ui").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

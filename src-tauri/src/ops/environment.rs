@@ -723,7 +723,26 @@ pub fn check_service_env_with(
                 .map(|p| p.to_string())
                 .collect::<Vec<_>>()
                 .join("/");
-            let (actual, status) = if healthy {
+            // 静态站「运行中」必须部署产物同时就位：端口是宿主 nginx 的，
+            // nginx 活着 ≠ 本站内容在——安装未完成时端口照样通，绝不允许
+            // 报「服务运行中（端口就绪）」掩盖缺失（2026-12-09 生产定案）。
+            let deployed = if def.static_site {
+                def.requires.iter().filter(|r| r.path.is_some()).all(|r| {
+                    let p = std::path::Path::new(&def.install_dir)
+                        .join(r.path.as_deref().unwrap_or_default());
+                    p.exists() || p.with_extension("exe").exists()
+                })
+            } else {
+                true
+            };
+            let (actual, status) = if !deployed {
+                (
+                    format!(
+                        "端口 {ports_txt} 可达，但本站部署产物缺失（安装未完成——旧内容或空目录不视为运行中）"
+                    ),
+                    CheckStatus::Warn,
+                )
+            } else if healthy {
                 if ports_txt.is_empty() {
                     ("服务运行中（进程检测通过）".to_string(), CheckStatus::Pass)
                 } else {
@@ -752,8 +771,11 @@ pub fn check_service_env_with(
                 status,
             );
             if it.status == CheckStatus::Warn {
-                it.fix_hint =
-                    "端口未就绪——刚启动请稍候 10-30 秒点「重新检查」；持续未就绪请到「监控中心」查看该服务日志排查启动失败原因".into();
+                it.fix_hint = if !deployed {
+                    "部署产物缺失——请到「修复中心 → 安装维护」重新安装本站（安装包放本地资源目录），完成后点「重新检查」".into()
+                } else {
+                    "端口未就绪——刚启动请稍候 10-30 秒点「重新检查」；持续未就绪请到「监控中心」查看该服务日志排查启动失败原因".into()
+                };
             }
             items.push(it);
         } else {
@@ -931,6 +953,15 @@ pub fn check_service_env_with(
         items.push(it);
     }
 
+    // ===== 5. 最近安装任务结果（与环境修复状态同一事实源）=====
+    // 用户定案（2026-12-09）：检测结果必须与修复状态完全对应——安装失败绝不
+    // 允许被端口/旧安装残留掩盖成「满足」（dfy-ui 生产实测：解压失败但旧
+    // index.html + nginx:80 都在，报告全绿）。安装失败 → 本项 Fail → 整体失败；
+    // 重新安装成功后新事件覆盖，本项转绿。
+    if let Some(it) = install_state_item(crate::ops_events::last_install_state(&def.id)) {
+        items.push(it);
+    }
+
     // 结论分级：真正的问题（Fail）> 自身警告（Warn）> 等待上游（Waiting）> 满足。
     // 只有「等待上游」时总体标等待——依赖没起来不再把整张卡拖成红色失败。
     let overall = if items.iter().any(|i| i.status == CheckStatus::Fail) {
@@ -951,10 +982,128 @@ pub fn check_service_env_with(
     }
 }
 
+/// 最近安装任务结论 → 检测项（纯函数，便于测试）：
+/// 失败 = Fail（整体立即红，端口/旧残留再也盖不住）；成功 = Pass；
+/// 已卸载 / 从未安装 = None（缺失交给 requires/端口项如实表达）。
+fn install_state_item(state: Option<crate::ops_events::LastInstall>) -> Option<CheckItem> {
+    use crate::ops_events::LastInstall;
+    match state? {
+        LastInstall::Failed { ts, detail } => {
+            let mut it = item(
+                "last-install",
+                "安装状态",
+                "安装",
+                "最近一次安装成功",
+                &format!("最近一次安装失败（{ts}）：{detail}"),
+                CheckStatus::Fail,
+            );
+            it.fix_hint =
+                "安装未完成——请到「修复中心 → 安装维护」重新安装（安装包放本地资源目录），完成后点「重新检查」".into();
+            Some(it)
+        }
+        LastInstall::Success { ts } => Some(item(
+            "last-install",
+            "安装状态",
+            "安装",
+            "最近一次安装成功",
+            &format!("最近一次安装成功（{ts}）"),
+            CheckStatus::Pass,
+        )),
+        LastInstall::Uninstalled { .. } => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ops::registry;
+
+    /// 安装状态项：失败 → Fail（整体必红）；成功 → Pass；卸载/无记录 → 不出项。
+    /// 纯函数注入，不读全局事件文件（避免测试间路径污染）。
+    #[test]
+    fn install_state_item_maps_task_result() {
+        use crate::ops_events::LastInstall;
+        let failed = install_state_item(Some(LastInstall::Failed {
+            ts: "2026-12-09 16:42:39".into(),
+            detail: "解压完成但未找到标志文件 index.html".into(),
+        }))
+        .expect("安装失败必须出检测项");
+        assert_eq!(failed.status, CheckStatus::Fail, "安装失败必须 Fail");
+        assert!(
+            failed.actual.contains("16:42:39"),
+            "应带失败时间：{}",
+            failed.actual
+        );
+
+        let ok = install_state_item(Some(LastInstall::Success {
+            ts: "2026-12-09 17:00:00".into(),
+        }))
+        .expect("安装成功出项");
+        assert_eq!(ok.status, CheckStatus::Pass);
+
+        assert!(
+            install_state_item(Some(LastInstall::Uninstalled {
+                ts: "2026-12-09 18:00:00".into()
+            }))
+            .is_none(),
+            "卸载后不出安装项（缺失由 requires/端口表达）"
+        );
+        assert!(install_state_item(None).is_none(), "从未安装不出项");
+    }
+
+    /// 静态站服务状态口径（2026-12-09 生产定案）：端口是宿主 nginx 的，
+    /// 「端口通」≠「本站在跑」——部署产物缺失时绝不允许报「服务运行中」。
+    #[test]
+    fn static_site_state_requires_deployed_content() {
+        let tmp = std::env::temp_dir().join(format!("dfy-ops-deploy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut def = def_of("dfy-ui");
+        def.install_dir = tmp.to_string_lossy().to_string();
+        // nginx 与 dfy-backend 都健康：依赖侧全绿，唯一变量是本站部署产物
+        let st = states(&[
+            ("dfy-ui", true, true, &[80]),
+            ("nginx", true, true, &[80]),
+            ("dfy-backend", true, true, &[48085]),
+        ]);
+
+        // 未部署：80 端口通也不许报运行中
+        let report = check_service_env_with(&def, &st, None);
+        let ss = report
+            .items
+            .iter()
+            .find(|i| i.id == "service-state")
+            .expect("运行中判定必须出服务状态项");
+        assert_eq!(
+            ss.status,
+            CheckStatus::Warn,
+            "端口通但部署产物缺失不得报运行中：{:?}",
+            ss.actual
+        );
+        assert!(
+            ss.actual.contains("部署产物缺失"),
+            "状态文案必须点明部署缺失：{}",
+            ss.actual
+        );
+
+        // 部署产物就位（index.html 落盘）→ 与端口组合判运行中
+        std::fs::write(tmp.join("index.html"), "<html/>").unwrap();
+        let report = check_service_env_with(&def, &st, None);
+        let ss = report
+            .items
+            .iter()
+            .find(|i| i.id == "service-state")
+            .unwrap();
+        assert_eq!(
+            ss.status,
+            CheckStatus::Pass,
+            "产物就位 + 端口通应报运行中：{:?}",
+            ss.actual
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     fn states(list: &[(&str, bool, bool, &[u16])]) -> DepStates {
         list.iter()
