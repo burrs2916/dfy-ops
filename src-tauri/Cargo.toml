@@ -1,6 +1,6 @@
 [package]
 name = "dfy-ops"
-version = "0.3.16"
+version = "0.3.17"
 description = "DFY运维平台"
 authors = ["DFY"]
 edition = "2021"
@@ -28,6 +28,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # Redis 原生客户端：RESP 协议 TCP 直连（纯 Rust，零外部依赖），
 # Redis 管理不再依赖 redis-cli.exe 子进程
 redis = "1.7"
+# 解压完全接管（2026-12-09 定案）：安装包解压、jar 体检读取全部走纯 Rust，
+# 不再调用 Windows 系统 tar / PowerShell——系统工具存在「返回成功但未写入
+# 任何文件」的失败模式，生产实测导致解压目标只剩旧残留、报错无从定责
+zip = "2"
 # MQTT 真实客户端：VerneMQ 探测用 rumqttc 的同步 Client
 # —— 替换手写协议帧，让连接、超时、CONNACK 解析由成熟库处理
 rumqttc = "0.25"

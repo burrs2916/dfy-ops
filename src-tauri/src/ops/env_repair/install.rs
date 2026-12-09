@@ -1,5 +1,6 @@
 //! 安装管线：JDK 解压安装 / MSI 静默安装 / ZIP 通用安装（MySQL/Redis）。
 
+use std::io::Read;
 use std::sync::Arc;
 
 #[cfg(target_os = "windows")]
@@ -1654,9 +1655,9 @@ pub fn runas_wait(exe: &str, args: &str) -> Result<(), String> {
     }
 }
 
-/// jar 内置配置体检：抽取 BOOT-INF/classes 下的 yaml 并检测重复键。
-/// jar 即 zip，Windows/macOS 自带的 bsdtar 都支持抽取指定成员；
-/// 抽取失败（非标准 jar / 缺文件）只跳过不阻塞——体检是防线不是关卡。
+/// jar 体检（纯 Rust 读取，2026-12-09 与解压接管同批落地）：jar 即 zip，
+/// 用 zip crate 直接读成员内容，不再调系统 tar 抽取落盘临时目录——
+/// 读取失败（非标准 jar / 缺文件）只跳过不阻塞——体检是防线不是关卡。
 // 调用方（jar 安装管线）仅 Windows 编译，macOS dev 侧放行 dead_code
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn check_jar_yaml(install_dir: &str) -> Result<Vec<String>, String> {
@@ -1664,62 +1665,126 @@ fn check_jar_yaml(install_dir: &str) -> Result<Vec<String>, String> {
     if !jar.is_file() {
         return Err(format!("jar 不存在：{}", jar.display()));
     }
-    let tmp = std::env::temp_dir().join(format!("dfy-ops-jarcheck-{}", std::process::id()));
-    std::fs::remove_dir_all(&tmp).ok();
-    std::fs::create_dir_all(&tmp).map_err(|e| format!("创建体检临时目录失败：{e}"))?;
+    let file = std::fs::File::open(&jar).map_err(|e| format!("打开 jar 失败：{e}"))?;
+    // 非标准 jar / 损坏 → 整个体检跳过（防线不是关卡），与旧 tar 失败同语义
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return Ok(Vec::new());
+    };
     let mut problems = Vec::new();
     for member in [
         "BOOT-INF/classes/application-local.yaml",
         "BOOT-INF/classes/application.yaml",
     ] {
-        let out = std::process::Command::new("tar")
-            .args([
-                "-xf",
-                jar.to_str().unwrap_or_default(),
-                member,
-                "-C",
-                tmp.to_str().unwrap_or_default(),
-            ])
-            .output()
-            .map_err(|e| format!("执行 tar 失败：{e}"))?;
-        if !out.status.success() {
-            continue; // 成员不存在（老版本结构）→ 跳过该文件
-        }
-        let path = tmp.join(member);
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        // 成员不存在（老版本结构）→ 跳过该文件
+        let Ok(mut f) = archive.by_name(member) else {
+            continue;
+        };
+        let mut text = String::new();
+        if f.read_to_string(&mut text).is_ok() {
             for p in crate::ops::external_config::find_duplicate_keys(&text) {
                 problems.push(format!("[{member}] {p}"));
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&tmp);
     Ok(problems)
 }
 
-/// 解压 zip 到目标目录：优先系统自带 bsdtar（快），失败回退 Expand-Archive。
-#[cfg(target_os = "windows")]
-fn extract_zip(zip: &str, dest: &str) -> Result<(), String> {
+// 调用方（安装管线）仅 Windows 编译，macOS dev 侧放行 dead_code
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+/// 纯 Rust 解压（2026-12-09 起解压环节完全由本程序接管，不再调用系统
+/// tar / PowerShell）：
+/// - 生产实测：Windows 系统 tar / Expand-Archive 存在「返回成功但未写入
+///   任何文件」的失败模式——目标目录只剩旧安装残留（assets/geo/logo.jpg），
+///   报「未找到 index.html」却分不清是包坏还是解压没生效
+/// - 逐条目解压，路径经 enclosed_name 校验（zip slip 防护，拒绝越界条目）
+/// - 每个条目失败都聚合上报，不再只给一句笼统的「解压失败」
+/// - 自检：清单有条目却 0 落盘 = 从未真正解压 → 当场报错并带包内顶层
+/// - 返回 zip 顶层清单，安装失败时与目标目录顶层并排展示、一次定责
+fn extract_zip(zip_path: &str, dest: &str) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(dest).map_err(|e| format!("创建目标目录失败：{e}"))?;
-    let tar = std::process::Command::new("tar")
-        .args(["-xf", zip, "-C", dest])
-        .output();
-    let tar_ok = matches!(&tar, Ok(o) if o.status.success());
-    if !tar_ok {
-        let ps = format!(
-            "Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
-            ps_quote(zip),
-            ps_quote(dest)
-        );
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &ps])
-            .output()
-            .map_err(|e| format!("无法启动解压工具：{e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!("解压失败：{err}"));
+    let file = std::fs::File::open(zip_path).map_err(|e| format!("打开安装包失败：{e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("安装包无法读取（损坏或非 zip）：{e}"))?;
+
+    let dest_root = std::path::Path::new(dest)
+        .canonicalize()
+        .map_err(|e| format!("目标目录不可用：{e}"))?;
+    let total = archive.len();
+
+    // zip 顶层清单（去重、排序）：安装失败时与目标目录顶层并排展示
+    let mut top: Vec<String> = Vec::new();
+    for i in 0..total {
+        if let Ok(e) = archive.by_index(i) {
+            let first = e
+                .name()
+                .split('/')
+                .find(|s| !s.is_empty())
+                .unwrap_or_default()
+                .to_string();
+            if !first.is_empty() && !top.iter().any(|x| *x == first) {
+                top.push(first);
+            }
         }
     }
-    Ok(())
+    top.sort();
+
+    let mut done = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    for i in 0..total {
+        let mut entry = match archive.by_index(i) {
+            Ok(e) => e,
+            Err(e) => {
+                failed.push(format!("#{}: {e}", i + 1));
+                continue;
+            }
+        };
+        // enclosed_name 拒绝绝对路径 / `..` 越界（zip slip），非法条目计入失败
+        let Some(rel) = entry.enclosed_name() else {
+            failed.push(format!("{}（非法路径）", entry.name()));
+            continue;
+        };
+        let out = dest_root.join(rel);
+        if entry.is_dir() {
+            let _ = std::fs::create_dir_all(&out);
+            done += 1;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let write = std::fs::File::create(&out).and_then(|mut f| std::io::copy(&mut entry, &mut f));
+        match write {
+            Ok(_) => done += 1,
+            Err(e) => failed.push(format!("{}: {e}", entry.name())),
+        }
+    }
+
+    if !failed.is_empty() {
+        let head: Vec<_> = failed.iter().take(5).cloned().collect();
+        return Err(format!(
+            "解压写入失败：{}/{} 个条目失败（{}）",
+            failed.len(),
+            total,
+            head.join("；")
+        ));
+    }
+    if total > 0 && done == 0 {
+        return Err(format!(
+            "解压自检失败：包内 {total} 个条目、实际落盘 0 个（从未真正解压）。包内顶层：{}",
+            top.join(", ")
+        ));
+    }
+    crate::debug_log::entry(
+        crate::debug_log::APP_SCOPE,
+        "INFO",
+        "install",
+        "extract_zip",
+        &format!(
+            "纯Rust解压完成 条目={done}/{total} 目标={dest} 顶层=[{}]",
+            top.join(",")
+        ),
+    );
+    Ok(top)
 }
 
 /// 在解压目录里递归找 NSIS 安装程序：排除卸载器，按文件名打分
@@ -1843,7 +1908,7 @@ fn locate_home(dest: &std::path::Path, marker: &str) -> Result<String, String> {
         })
         .unwrap_or_default();
     Err(format!(
-        "解压完成但未找到标志文件 {marker}（顶层结构：{top}），请确认安装包内容完整"
+        "解压完成但未找到标志文件 {marker}（目标目录顶层：{top}）"
     ))
 }
 
@@ -2158,7 +2223,16 @@ async fn run_zip_install(
         let zp = zip_path.clone();
         let dd = install_dir.clone();
         tokio::task::spawn_blocking(move || {
-            extract_zip(&zp, &dd).and_then(|()| locate_home(std::path::Path::new(&dd), marker))
+            extract_zip(&zp, &dd).and_then(|zip_top| {
+                // 双清单并排定责：包内顶层 vs 目标目录顶层当场对比——
+                // 包内有 {marker} 而目标没有 = 解压未生效；两边都没有 = 包本身不完整
+                locate_home(std::path::Path::new(&dd), marker).map_err(|dest_err| {
+                    format!(
+                        "{dest_err}；安装包顶层：[{}]（包内有 {marker} 而目标没有 → 解压未生效；包内也没有 → 安装包本身不完整）",
+                        zip_top.join(", ")
+                    )
+                })
+            })
         })
         .await
     };
@@ -3116,6 +3190,54 @@ mod tests {
         let (n2, failed2) = prune_gateway_dev_files(&base, zip_inside.to_str().unwrap());
         assert_eq!(n2, 0, "已干净的目录再清理不应删除任何东西");
         assert!(failed2.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 纯 Rust 解压接管后的行为契约：真实造包 → 解压 → 落盘完整、
+    /// 顶层清单正确；坏包（无法读取）当场报错；0 落盘自检报错。
+    #[test]
+    fn extract_zip_pure_rust_roundtrip() {
+        use std::io::Write as _;
+
+        let base = std::env::temp_dir().join(format!("dfy-ops-extzip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let zip_path = base.join("pack.zip");
+        let dest = base.join("out");
+
+        // 造一个含 index.html + 嵌套资源的真实 zip
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
+            zw.start_file("index.html", opts).unwrap();
+            zw.write_all(b"<html>ok</html>").unwrap();
+            zw.start_file("assets/app.js", opts).unwrap();
+            zw.write_all(b"console.log(1)").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let top = extract_zip(zip_path.to_str().unwrap(), dest.to_str().unwrap())
+            .expect("完好的包必须解压成功");
+        assert_eq!(top, vec!["assets".to_string(), "index.html".to_string()]);
+        assert!(dest.join("index.html").is_file(), "标志文件必须真实落盘");
+        assert!(dest.join("assets/app.js").is_file(), "嵌套资源必须落盘");
+
+        // 坏包：不是 zip → 必须当场报错（而不是返回成功留下空目录）
+        let bad = base.join("bad.zip");
+        std::fs::write(&bad, b"definitely not a zip").unwrap();
+        let err = extract_zip(bad.to_str().unwrap(), base.join("out2").to_str().unwrap())
+            .expect_err("坏包必须报错");
+        assert!(err.contains("无法读取"), "坏包错误应点明包不可读：{err}");
+
+        // 目标目录顶层 + 包内顶层双清单定责链路（locate_home 仅 Windows 编译）
+        #[cfg(target_os = "windows")]
+        {
+            let err =
+                super::locate_home(&dest, "no-such-marker.txt").expect_err("没有标志文件必须失败");
+            assert!(err.contains("目标目录顶层"), "错误应带目标顶层：{err}");
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
