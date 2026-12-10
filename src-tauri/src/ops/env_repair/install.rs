@@ -408,8 +408,8 @@ http {{
 // 直出 gateway-console/dist，并把 /api、/admin-api、/ws 反代到 edge-conductor
 // (8084/8085) 与 dfy-backend (48085)（与源码工程的 proxy.conf.json 同口径）。
 // 2026-11-10 定案：彻底取代 ng serve 方案——解压 + 接管即装完，无 Node/npm。
-const GW_CONSOLE_BLOCK_START: &str = "# >>> dfy-ops gateway-console (auto) >>>";
-const GW_CONSOLE_BLOCK_END: &str = "# <<< dfy-ops gateway-console (auto) <<<";
+// marker 常量归一在 nginx_config（parse/apply 跳过该块时同源引用，防两边漂移）。
+use crate::ops::nginx_config::{GW_CONSOLE_BLOCK_END, GW_CONSOLE_BLOCK_START};
 
 /// 摘除 marker 包裹的整块（含 marker 行，块后补进的换行一并吃掉）；不存在则原样返回。
 fn strip_marked_block(text: &str, start: &str, end: &str) -> String {
@@ -481,15 +481,9 @@ server {
 }
 
 /// 写入 conf 之后的校验与热加载（两处写入方共用）：
-/// nginx.exe 在则 `nginx -t`——不过就还原 original 并 Err；
-/// master 在跑则 `-s reload`——失败只落日志不阻断（重启后生效）。
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn validate_and_reload(
-    nginx_dir: &str,
-    conf_path: &str,
-    original: &str,
-    conf: &std::path::Path,
-) -> Result<(), String> {
+/// `nginx -t` 校验指定配置文件；nginx.exe 不存在时跳过（Ok——机器还没装
+/// nginx，conf 待其安装/启动后生效）。Err = 校验失败详情（stderr 原文）。
+pub fn nginx_test(nginx_dir: &str, conf_path: &str) -> Result<(), String> {
     let exe = format!("{nginx_dir}/nginx.exe");
     if !std::path::Path::new(&exe).is_file() {
         crate::debug_log::entry(
@@ -508,21 +502,34 @@ fn validate_and_reload(
         .args(["-t", "-p", &prefix, "-c", conf_path])
         .current_dir(nginx_dir)
         .output();
-    let test_ok = matches!(&test, Ok(o) if o.status.success());
-    if !test_ok {
-        let detail = match &test {
-            Ok(o) => {
-                let mut d = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                if d.is_empty() {
-                    d = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                }
-                d
+    match &test {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let mut d = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if d.is_empty() {
+                d = String::from_utf8_lossy(&o.stdout).trim().to_string();
             }
-            Err(e) => e.to_string(),
-        };
+            Err(d)
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// nginx.exe 在则 `nginx -t`——不过就还原 original 并 Err；
+/// master 在跑则 `-s reload`——失败只落日志不阻断（重启后生效）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn validate_and_reload(
+    nginx_dir: &str,
+    conf_path: &str,
+    original: &str,
+    conf: &std::path::Path,
+) -> Result<(), String> {
+    if let Err(detail) = nginx_test(nginx_dir, conf_path) {
         let _ = std::fs::write(conf, original);
         return Err(format!("nginx -t 校验失败，已回滚原配置：{detail}"));
     }
+    let exe = format!("{nginx_dir}/nginx.exe");
+    let prefix = format!("{nginx_dir}/");
     if crate::api::handlers_repair::image_running("nginx.exe") {
         let reload = crate::win_cmd::std_cmd(&exe)
             .args(["-s", "reload", "-p", &prefix, "-c", conf_path])
@@ -614,6 +621,32 @@ pub fn remove_nginx_gateway_console(nginx_dir: &str) -> Result<String, String> {
     }
     validate_and_reload(&nginx_dir, &conf_path, &original, conf)?;
     Ok("已从 Nginx 摘除 4200 托管配置并热加载（Nginx 继续运行，不影响其他站点）".to_string())
+}
+
+/// 配置面板保存后的 gateway 托管块规范化（纯文本级，幂等）：
+/// v0.3.23 之前的 apply 会把 marker 块内的 listen/proxy_pass/root 一并替换成
+/// 主站值（两个 server 同端口 → nginx duplicate listen 拒载，改端口后前端全挂）。
+/// marker 存在 → 按规范模板重贴（块本就标注「勿手动编辑」，规范值即真值）；
+/// marker 不存在 → 原样返回（gateway 未接入的机器不主动加块）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn normalize_gateway_console_block(text: &str) -> String {
+    if !text.contains(GW_CONSOLE_BLOCK_START) {
+        return text.to_string();
+    }
+    let gw_home: String = crate::ops::registry::services()
+        .into_iter()
+        .find(|s| s.id == "gateway-console")
+        .map(|s| s.install_dir)
+        .unwrap_or_else(|| "C:/services/gateway-console".into());
+    let stripped = strip_marked_block(text, GW_CONSOLE_BLOCK_START, GW_CONSOLE_BLOCK_END);
+    let Some(idx) = stripped.rfind('}') else {
+        return text.to_string(); // 结构异常不动，交给 nginx -t 如实报错
+    };
+    let mut out = String::with_capacity(stripped.len() + 1200);
+    out.push_str(&stripped[..idx]);
+    out.push_str(gateway_console_server_block(&gw_home).trim_start_matches('\n'));
+    out.push_str(&stripped[idx..]);
+    out
 }
 
 /// 通用修复任务：ZIP 免安装版离线安装（mysql/redis/java）——
@@ -2372,6 +2405,11 @@ async fn run_zip_install(
     // 保证「重装=修复程序文件，配置不动」。恢复失败则保留默认版并明确告知。
     if let Some(saved) = user_nginx_conf {
         let conf_path = format!("{home}\\conf\\nginx.conf");
+        // 恢复前规范化 gateway 托管块：旧版面板的全局替换可能已把它改坏
+        // （gateway 的 listen/proxy_pass/root 被并到主站值 → duplicate listen，
+        // 原样恢复会让重装后 nginx 直接起不来）。块标注「自动勿编辑」，
+        // 规范值即真值；主站字段是用户可配的，原样保留不动。
+        let saved = normalize_gateway_console_block(&saved);
         match std::fs::write(&conf_path, &saved) {
             Ok(()) => {
                 state.log(
@@ -3068,6 +3106,66 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// normalize_gateway_console_block：被旧版 apply 改坏的 marker 块按规范模板
+    /// 重贴（幂等）；无 marker 的配置原样返回（gateway 未接入的机器不加块）。
+    #[test]
+    fn normalize_gateway_repairs_corrupted_block() {
+        // 旧版全局替换的典型现场：gateway 块的 listen 4200 被改成主站端口、
+        // 反代被改成同值、root 被改成主站目录
+        let corrupted = r#"worker_processes  1;
+
+events {
+}
+
+http {
+    server {
+        listen       88;
+        root  C:/services/dfy-ui-admin-vue3-master;
+    }
+
+# >>> dfy-ops gateway-console (auto) >>> 静态托管，勿手动编辑
+server {
+    listen 88;
+    root "C:/services/dfy-ui-admin-vue3-master";
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8085/admin-api/;
+    }
+}
+# <<< dfy-ops gateway-console (auto) <<<
+}
+"#;
+        let fixed = normalize_gateway_console_block(corrupted);
+        // 主站块不动
+        assert!(
+            fixed.contains("listen       88;"),
+            "主站配置不能动: {fixed}"
+        );
+        // gateway 块恢复规范值
+        assert!(
+            fixed.contains("listen 4200;"),
+            "gateway 必须回到 4200: {fixed}"
+        );
+        assert!(
+            fixed.contains("proxy_pass http://127.0.0.1:8084;"),
+            "{fixed}"
+        );
+        assert!(
+            fixed.contains("proxy_pass http://127.0.0.1:8085;"),
+            "{fixed}"
+        );
+        assert!(
+            fixed.contains("C:/services/gateway-console/dist"),
+            "gateway root 恢复: {fixed}"
+        );
+        // 幂等：再跑一次零变化
+        let again = normalize_gateway_console_block(&fixed);
+        assert_eq!(fixed, again, "规范化必须幂等");
+        // 无 marker：原样返回
+        let plain = "server {\n    listen 80;\n}\n";
+        assert_eq!(normalize_gateway_console_block(plain), plain);
     }
 
     /// relocate_home_contents：版本子目录内容搬平到安装根（nginx/dfy-ui 状态探测的关键前提）。

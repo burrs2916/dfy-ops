@@ -1503,7 +1503,33 @@ pub async fn external_config_update(
         );
         let install_dir = def.install_dir.clone();
         let written = blocking(move || {
-            crate::ops::nginx_config::write(std::path::Path::new(&install_dir), &cfg)
+            let dir = std::path::Path::new(&install_dir);
+            let conf_path = dir.join("conf").join("nginx.conf");
+            // 写盘前原文：-t 校验不过时回滚到用户上一次可用配置，
+            // 绝不把坏配置留在盘上（否则 reload 失败只是「下次生效」，
+            // 下次 nginx 启动直接起不来，比保存报错严重得多）
+            let original = std::fs::read_to_string(&conf_path)
+                .map_err(|e| format!("读取 nginx.conf 失败：{e}"))?;
+            let p = crate::ops::nginx_config::write(dir, &cfg)?;
+            // gateway 托管块规范化：旧版 apply 曾把 marker 块内的 listen/
+            // proxy_pass/root 一并改坏（duplicate listen → nginx 拒载）。
+            // marker 在则按规范模板重贴（幂等，内容一致零改动）
+            let after = std::fs::read_to_string(&conf_path)
+                .map_err(|e| format!("读取写入后的 nginx.conf 失败：{e}"))?;
+            let fixed = crate::ops::env_repair::install::normalize_gateway_console_block(&after);
+            if fixed != after {
+                std::fs::write(&conf_path, &fixed)
+                    .map_err(|e| format!("规范化 gateway 托管块失败：{e}"))?;
+            }
+            // 写盘后先 nginx -t：不过则回滚原文并报错
+            let conf_str = conf_path.to_string_lossy().replace('\\', "/");
+            if let Err(detail) =
+                crate::ops::env_repair::install::nginx_test(&install_dir, &conf_str)
+            {
+                let _ = std::fs::write(&conf_path, &original);
+                return Err(format!("nginx -t 校验失败，已回滚原配置：{detail}"));
+            }
+            Ok(p)
         })
         .await;
         // 写盘成功后自动热加载（nginx -s reload）：运行中立即生效，无需用户

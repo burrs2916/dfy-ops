@@ -33,6 +33,14 @@ pub fn config_path(install_dir: &Path) -> PathBuf {
     install_dir.join("conf").join("nginx.conf")
 }
 
+/// gateway-console 托管块 marker（install.rs 的模板用同一对常量追加/摘除）。
+/// parse/apply 必须感知该块：它自带 listen 4200 与三条 proxy_pass、一个 root——
+/// 不跳过的话，解析会把主站端口读成 4200（文件里它在主 server 之后，逐行覆盖
+/// 取到最后一个 listen），保存一次会把块内 listen/proxy_pass/root 全部替换成
+/// 主站值（两个 server 同端口 duplicate listen → nginx 拒载，改端口后前端全挂）。
+pub const GW_CONSOLE_BLOCK_START: &str = "# >>> dfy-ops gateway-console (auto) >>>";
+pub const GW_CONSOLE_BLOCK_END: &str = "# <<< dfy-ops gateway-console (auto) <<<";
+
 /// 从一行指令中提取 (指令名, 原始分隔空格数, 值字符串)。
 /// `"listen       80;"` → `("listen", 7, "80")`。
 fn parse_directive_with_spacing(line: &str) -> Option<(&str, usize, String)> {
@@ -82,9 +90,25 @@ fn build_proxy_pass(host: &str, port: &str) -> String {
 }
 
 /// 从 nginx.conf 文本解析运维字段。
+/// 只解析主站 server 块：gateway-console marker 块（listen 4200 / 三条反代 /
+/// 自己的 root）整体跳过——否则「最后一个 listen/proxy_pass 胜出」会把主站
+/// 端口读成 4200、反代目标读成 8085，检测/访问地址/面板全跟着错。
 pub fn parse(text: &str) -> NginxConfig {
     let mut cfg = NginxConfig::default();
+    let mut in_gw = false;
     for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with(GW_CONSOLE_BLOCK_START) {
+            in_gw = true;
+            continue;
+        }
+        if t.starts_with(GW_CONSOLE_BLOCK_END) {
+            in_gw = false;
+            continue;
+        }
+        if in_gw {
+            continue;
+        }
         let Some((name, val)) = parse_directive(line) else {
             continue;
         };
@@ -107,9 +131,27 @@ pub fn parse(text: &str) -> NginxConfig {
 
 /// 用 new_cfg 的值逐行替换 nginx.conf 中对应指令（保留原有缩进和格式）。
 /// 字段为空字符串时不覆盖原值。
+/// gateway-console marker 块内的行原样保留——它是「勿手动编辑」的自动托管块，
+/// listen 4200 / 三条反代 / root 不属于主站运维字段，全局替换会把它改坏。
 pub fn apply(text: &str, new_cfg: &NginxConfig) -> String {
     let mut out = Vec::with_capacity(text.lines().count());
+    let mut in_gw = false;
     for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with(GW_CONSOLE_BLOCK_START) {
+            in_gw = true;
+            out.push(line.to_string());
+            continue;
+        }
+        if t.starts_with(GW_CONSOLE_BLOCK_END) {
+            in_gw = false;
+            out.push(line.to_string());
+            continue;
+        }
+        if in_gw {
+            out.push(line.to_string());
+            continue;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             out.push(line.to_string());
@@ -481,5 +523,99 @@ http {
         assert_eq!(c.listen_port, "80");
         assert_eq!(c.backend_host, "127.0.0.1");
         assert_eq!(c.server_name, "localhost");
+    }
+
+    /// 带 gateway-console 托管块的真实布局（主 server 在前、marker 块在 http 末尾）。
+    const SAMPLE_WITH_GW: &str = r#"worker_processes  1;
+
+events {
+    worker_connections  1024;
+}
+
+http {
+    server {
+        listen       8080;
+        server_name  localhost;
+
+        root  C:/services/dfy-ui-admin-vue3-master;
+
+        location /admin-api/ {
+            proxy_pass http://127.0.0.1:48085/admin-api/;
+        }
+    }
+
+# >>> dfy-ops gateway-console (auto) >>> 静态托管，勿手动编辑
+server {
+    listen 4200;
+    server_name localhost;
+
+    root "C:/services/gateway-console/dist";
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8084;
+    }
+
+    location /admin-api/ {
+        proxy_pass http://127.0.0.1:48085;
+    }
+
+    location /ws {
+        proxy_pass http://127.0.0.1:8085;
+    }
+}
+# <<< dfy-ops gateway-console (auto) <<<
+}
+"#;
+
+    /// 解析必须只认主站块：gateway 块在文件末尾，逐行覆盖会把主站端口读成
+    /// 4200、反代读成 8085、root 读成 gateway 的 dist——检测/面板/访问地址全错。
+    #[test]
+    fn parse_skips_gateway_block() {
+        let c = parse(SAMPLE_WITH_GW);
+        assert_eq!(c.listen_port, "8080", "主站 listen，不是 gateway 的 4200");
+        assert_eq!(c.backend_port, "48085", "主站反代，不是 gateway 的 8085");
+        assert_eq!(c.backend_host, "127.0.0.1");
+        assert_eq!(
+            c.frontend_root, "C:/services/dfy-ui-admin-vue3-master",
+            "主站 root，不是 gateway 的 dist"
+        );
+    }
+
+    /// 保存主站配置绝不能碰 gateway 块：块内 listen/proxy_pass/root 逐字保留
+    /// （否则两个 server 同端口 duplicate listen → nginx 拒载，前端全挂）。
+    #[test]
+    fn apply_preserves_gateway_block_verbatim() {
+        let new = NginxConfig {
+            listen_port: "88".into(),
+            backend_host: "192.168.56.101".into(),
+            backend_port: "48085".into(),
+            ..Default::default()
+        };
+        let out = apply(SAMPLE_WITH_GW, &new);
+        // 主站已改
+        assert!(out.contains("listen       88;"), "{out}");
+        assert!(
+            out.contains("proxy_pass http://192.168.56.101:48085/admin-api/;"),
+            "{out}"
+        );
+        // gateway 块逐字保留
+        let gw_start = out.find(GW_CONSOLE_BLOCK_START).unwrap();
+        let gw_end = out.find(GW_CONSOLE_BLOCK_END).unwrap();
+        let orig_start = SAMPLE_WITH_GW.find(GW_CONSOLE_BLOCK_START).unwrap();
+        let orig_end = SAMPLE_WITH_GW.find(GW_CONSOLE_BLOCK_END).unwrap();
+        assert_eq!(
+            &out[gw_start..gw_end + GW_CONSOLE_BLOCK_END.len()],
+            &SAMPLE_WITH_GW[orig_start..orig_end + GW_CONSOLE_BLOCK_END.len()],
+            "gateway 块必须逐字不变"
+        );
+        assert!(out.contains("listen 4200;"), "gateway 监听不能被改: {out}");
+        assert!(
+            out.contains("proxy_pass http://127.0.0.1:8085;"),
+            "gateway WS 反代不能被改: {out}"
+        );
+        // 改完再解析仍是主站字段（roundtrip 稳定）
+        let c = parse(&out);
+        assert_eq!(c.listen_port, "88");
+        assert_eq!(c.backend_port, "48085");
     }
 }
