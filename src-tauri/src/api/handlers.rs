@@ -1887,24 +1887,8 @@ pub async fn platform_open(State(state): State<Arc<AppState>>) -> Json<serde_jso
             .unwrap_or(false);
     let url_for_cmd = url.clone();
     let result = tokio::task::spawn_blocking(move || {
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            std::process::Command::new("cmd")
-                .args(["/C", "start", "", &url_for_cmd])
-                .creation_flags(0x0800_0000)
-                .spawn()
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            std::process::Command::new("open")
-                .arg(&url_for_cmd)
-                .spawn()
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }
+        // 纯 Rust 打开（ShellExecuteExW verb=open）——原 `cmd /c start "" url`
+        crate::win_api::open_url(&url_for_cmd)
     })
     .await;
     match result {

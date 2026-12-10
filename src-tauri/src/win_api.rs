@@ -50,6 +50,14 @@ pub fn all_image_pids() -> std::collections::HashMap<String, Vec<u32>> {
     map
 }
 
+/// 全部进程 PID（Toolhelp 快照；命令行全量采集等场景用）。
+pub fn all_pids() -> Vec<u32> {
+    imp::process_rows()
+        .into_iter()
+        .map(|(pid, _, _)| pid)
+        .collect()
+}
+
 /// 全量 (pid → LISTEN 端口)，一次取表替代逐端口查询（进程状态快照用）。
 pub fn all_pid_ports() -> std::collections::HashMap<u32, Vec<u16>> {
     let mut map: std::collections::HashMap<u32, Vec<u16>> = std::collections::HashMap::new();
@@ -69,13 +77,27 @@ pub fn service_running(name: &str) -> bool {
     imp::service_running(name)
 }
 
-// UAC 提权执行 .cmd 脚本（纯 Rust：ShellExecuteExW + runas verb，不经
-// PowerShell）——等待完成返回进程退出码。
-// ① UAC 被取消/拒绝：Err，且能精确区分（Win32 错误码 1223 ERROR_CANCELLED）；
-// ② 提权执行：命令输出由脚本内重定向到日志文件（Start-Process 不继承管道、
-//    输出全被吞掉的问题根除），脚本窗口 SW_HIDE 不闪黑窗。
-pub fn runas_script(script_path: &std::path::Path) -> Result<i32, String> {
-    imp::runas_script(script_path)
+// ===== 服务写操作（应用整体 requireAdministrator 后本进程即有权限，
+// 直接 SCM API，不再经 cmd/net/sc 提权脚本） =====
+
+/// 删除 Windows 服务注册（等价 sc delete；失败返回 Err，成败以复核为准）。
+pub fn service_delete(name: &str) -> Result<(), String> {
+    imp::service_delete(name)
+}
+
+/// 启动 Windows 服务（等价 net start）。仅发起，成败以调用方复核为准。
+pub fn service_start(name: &str) -> Result<(), String> {
+    imp::service_start(name)
+}
+
+/// 停止 Windows 服务（等价 net stop）。仅发起，成败以调用方复核为准。
+pub fn service_stop(name: &str) -> Result<(), String> {
+    imp::service_stop(name)
+}
+
+/// 用系统默认处理器打开 URL/文件（ShellExecuteExW verb=open，等价双击）。
+pub fn open_url(target: &str) -> Result<(), String> {
+    imp::open_url(target)
 }
 
 #[cfg(target_os = "windows")]
@@ -287,43 +309,77 @@ mod imp {
         }
     }
 
-    /// ShellExecuteExW runas 提权执行脚本；UAC 取消时报 ERROR_CANCELLED(1223)。
-    pub fn runas_script(script_path: &std::path::Path) -> Result<i32, String> {
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, WaitForSingleObject, INFINITE,
+    /// DELETE 访问权（Win32 标准常量）。
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+
+    pub fn service_delete(name: &str) -> Result<(), String> {
+        use windows_sys::Win32::System::Services::DeleteService;
+        unsafe {
+            let Some(svc) = open_service(name, DELETE_ACCESS) else {
+                return Err(format!("打开服务 {name} 失败（不存在或无权限）"));
+            };
+            let ok = DeleteService(svc);
+            let err = std::io::Error::last_os_error();
+            CloseServiceHandle(svc);
+            if ok == 0 {
+                return Err(format!("删除服务 {name} 失败：{err}"));
+            }
+            Ok(())
+        }
+    }
+
+    pub fn service_start(name: &str) -> Result<(), String> {
+        use windows_sys::Win32::System::Services::{StartServiceW, SERVICE_START};
+        unsafe {
+            let Some(svc) = open_service(name, SERVICE_START | SERVICE_QUERY_STATUS) else {
+                return Err(format!("打开服务 {name} 失败（不存在或无权限）"));
+            };
+            let ok = StartServiceW(svc, 0, std::ptr::null());
+            let err = std::io::Error::last_os_error();
+            CloseServiceHandle(svc);
+            if ok == 0 {
+                return Err(format!("启动服务 {name} 失败：{err}"));
+            }
+            Ok(())
+        }
+    }
+
+    pub fn service_stop(name: &str) -> Result<(), String> {
+        use windows_sys::Win32::System::Services::{
+            ControlService, SERVICE_CONTROL_STOP, SERVICE_STOP,
         };
-        use windows_sys::Win32::UI::Shell::{
-            ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
-        };
-        // 临时 wide 缓冲必须先绑定：指针要活到 ShellExecuteExW 返回之后
-        let verb = wide("runas");
-        let file = wide("cmd.exe");
-        let params = wide(&format!("/c \"{}\"", script_path.display()));
+        unsafe {
+            let Some(svc) = open_service(name, SERVICE_STOP | SERVICE_QUERY_STATUS) else {
+                return Err(format!("打开服务 {name} 失败（不存在或无权限）"));
+            };
+            let mut status: windows_sys::Win32::System::Services::SERVICE_STATUS =
+                std::mem::zeroed();
+            let ok = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+            let err = std::io::Error::last_os_error();
+            CloseServiceHandle(svc);
+            if ok == 0 {
+                return Err(format!("停止服务 {name} 失败：{err}"));
+            }
+            Ok(())
+        }
+    }
+
+    /// ShellExecuteExW verb=open 打开 URL（系统默认浏览器/关联程序）。
+    pub fn open_url(target: &str) -> Result<(), String> {
+        use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
+        let verb = wide("open");
+        let file = wide(target);
         unsafe {
             let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
             info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-            info.fMask = SEE_MASK_NOCLOSEPROCESS;
             info.lpVerb = verb.as_ptr();
             info.lpFile = file.as_ptr();
-            info.lpParameters = params.as_ptr();
-            info.nShow = 0; // SW_HIDE：脚本的 cmd 窗口不弹（UAC 确认框是系统 UI，照常显示）
+            info.nShow = 1; // SW_SHOWNORMAL
             if ShellExecuteExW(&mut info) == 0 {
                 let err = std::io::Error::last_os_error();
-                return Err(if err.raw_os_error() == Some(1223) {
-                    "UAC 提权被取消或拒绝（用户点了「否」）".to_string()
-                } else {
-                    format!("提权启动失败：{err}")
-                });
+                return Err(format!("打开 {target} 失败：{err}"));
             }
-            let h = info.hProcess;
-            if h == 0 {
-                return Err("提权成功但未获取到进程句柄".into());
-            }
-            WaitForSingleObject(h, INFINITE);
-            let mut code: u32 = 0;
-            GetExitCodeProcess(h, &mut code);
-            CloseHandle(h);
-            Ok(code as i32)
+            Ok(())
         }
     }
 }
@@ -356,7 +412,16 @@ mod imp {
     pub fn service_running(_name: &str) -> bool {
         false
     }
-    pub fn runas_script(_script_path: &std::path::Path) -> Result<i32, String> {
-        Err("提权执行仅支持 Windows 目标机".into())
+    pub fn service_delete(_name: &str) -> Result<(), String> {
+        Err("服务管理仅支持 Windows 目标机".into())
+    }
+    pub fn service_start(_name: &str) -> Result<(), String> {
+        Err("服务管理仅支持 Windows 目标机".into())
+    }
+    pub fn service_stop(_name: &str) -> Result<(), String> {
+        Err("服务管理仅支持 Windows 目标机".into())
+    }
+    pub fn open_url(_target: &str) -> Result<(), String> {
+        Err("打开 URL 仅支持 Windows 目标机".into())
     }
 }

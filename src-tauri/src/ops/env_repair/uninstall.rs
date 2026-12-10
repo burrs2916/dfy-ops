@@ -3,9 +3,7 @@
 use std::sync::Arc;
 
 #[cfg(target_os = "windows")]
-use super::{
-    finish, managed_java_home, remove_user_path_entry, runas_wait, service_spec, JDK_MANAGED_HOME,
-};
+use super::{finish, managed_java_home, remove_user_path_entry, service_spec, JDK_MANAGED_HOME};
 use super::{EnvCache, RepairState};
 
 // ===== 卸载 / 维护（mysql/redis：停服务 → 注销服务 → 可选删目录；java：MSI 静默卸载） =====
@@ -311,17 +309,18 @@ async fn run_nsis_app_uninstall(
     };
     state.log(format!("执行卸载器：{cmd}"));
 
-    // 3) UAC 静默执行（Start-Process -Wait：无 shell 解释层，程序/参数引号感知拆分）
+    // 3) 静默执行（应用整体管理员：子进程继承 token，直接执行——
+    //    原 Start-Process -Verb RunAs 提权脚本；raw_arg 保持参数串语义）
     let (prog, args) = super::install::split_program_args(&cmd);
-    let ps = format!(
-        "Start-Process -FilePath '{p}' -ArgumentList '{a}' -Verb RunAs -Wait",
-        p = prog.replace('\'', "''"),
-        a = args.replace('\'', "''"),
-    );
+    let prog = prog.to_string();
+    let args = args.to_string();
     let out = tokio::task::spawn_blocking(move || {
-        crate::win_cmd::std_cmd("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-            .stdin(std::process::Stdio::null())
+        use std::os::windows::process::CommandExt;
+        let mut c = crate::win_cmd::std_cmd(&prog);
+        if !args.is_empty() {
+            c.raw_arg(&args);
+        }
+        c.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
@@ -562,14 +561,15 @@ async fn run_flat_dir_uninstall(
             scale1 = scale.1
         ),
     );
-    // 目录删除走 UAC 脚本（与 nginx 同款）：rmdir /s /q；日志目录一并随目录删除
-    let script = format!("rmdir /s /q \"{install_dir}\"");
-    state.log("请在 UAC 弹窗中点击「是」…");
-    let run =
-        tokio::task::spawn_blocking(move || runas_wait("cmd.exe", &format!("/c {script}"))).await;
+    // 目录删除：应用整体管理员权限 → 纯 Rust 直接删（原 rmdir /s /q UAC 脚本）
+    let dir_del = install_dir.clone();
+    let run = tokio::task::spawn_blocking(move || {
+        std::fs::remove_dir_all(&dir_del).map_err(|e| format!("{e}（{dir_del}）"))
+    })
+    .await;
     match run {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => state.log(format!("清理命令返回：{e}（将以实际状态复核）")),
+        Ok(Err(e)) => state.log(format!("清理返回：{e}（将以实际状态复核）")),
         Err(e) => {
             finish(state, env_cache, false, format!("卸载任务异常：{e}")).await;
             return;
@@ -693,14 +693,15 @@ async fn run_edge_uninstall(
             scale.0, scale.1
         ),
     );
-    // 目录删除走 UAC 脚本（与 nginx/dfy 同款）：rmdir /s /q
-    let script = format!("rmdir /s /q \"{install_dir}\"");
-    state.log("请在 UAC 弹窗中点击「是」…");
-    let run =
-        tokio::task::spawn_blocking(move || runas_wait("cmd.exe", &format!("/c {script}"))).await;
+    // 目录删除：应用整体管理员权限 → 纯 Rust 直接删（原 rmdir /s /q UAC 脚本）
+    let dir_del = install_dir.clone();
+    let run = tokio::task::spawn_blocking(move || {
+        std::fs::remove_dir_all(&dir_del).map_err(|e| format!("{e}（{dir_del}）"))
+    })
+    .await;
     match run {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => state.log(format!("清理命令返回：{e}（将以实际状态复核）")),
+        Ok(Err(e)) => state.log(format!("清理返回：{e}（将以实际状态复核）")),
         Err(e) => {
             finish(state, env_cache, false, format!("卸载任务异常：{e}")).await;
             return;
@@ -813,9 +814,10 @@ async fn run_greptimedb_uninstall(
             if std::path::Path::new(&data_dir).is_dir() {
                 state.patch(|j| j.stage = "delete_data".into());
                 state.log(format!("勾选了删除数据 → 一并删除时序数据目录 {data_dir}"));
-                let script = format!("rmdir /s /q \"{data_dir}\"");
+                // 纯 Rust 直接删（应用整体管理员，原 rmdir UAC 脚本）
+                let data_del = data_dir.clone();
                 let run = tokio::task::spawn_blocking(move || {
-                    runas_wait("cmd.exe", &format!("/c {script}"))
+                    std::fs::remove_dir_all(&data_del).map_err(|e| format!("{e}（{data_del}）"))
                 })
                 .await;
                 match run {
@@ -840,14 +842,15 @@ async fn run_greptimedb_uninstall(
     }
 
     state.patch(|j| j.stage = "delete".into());
-    // greptimedb 目录删除走 UAC 脚本（与 edge-conductor/dfy 同款）：rmdir /s /q
-    let script = format!("rmdir /s /q \"{install_dir}\"");
-    state.log("请在 UAC 弹窗中点击「是」…");
-    let run =
-        tokio::task::spawn_blocking(move || runas_wait("cmd.exe", &format!("/c {script}"))).await;
+    // greptimedb 目录删除：应用整体管理员 → 纯 Rust 直接删（原 rmdir UAC 脚本）
+    let dir_del = install_dir.clone();
+    let run = tokio::task::spawn_blocking(move || {
+        std::fs::remove_dir_all(&dir_del).map_err(|e| format!("{e}（{dir_del}）"))
+    })
+    .await;
     match run {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => state.log(format!("清理命令返回：{e}（将以实际状态复核）")),
+        Ok(Err(e)) => state.log(format!("清理返回：{e}（将以实际状态复核）")),
         Err(e) => {
             finish(state, env_cache, false, format!("卸载任务异常：{e}")).await;
             return;
@@ -1031,36 +1034,50 @@ async fn run_uninstall(
     }
 
     state.patch(|j| j.stage = "uninstall".into());
-    // 一次 UAC：MSI 卸载 + 停服务 + 注销服务 (+ 删目录)。各段在对应对象不存在时
-    // 报错无碍，退出码也不作数——成败以执行后的重探为准
-    let mut parts: Vec<String> = msi_entries
-        .iter()
-        .map(|(_, g)| format!("msiexec /x {g} /quiet /norestart"))
-        .collect();
-    parts.push(format!("net stop {svc}"));
-    // 进程未退出（InnoDB 落盘慢、服务 STOP_PENDING）就 sc delete 会得到
-    // 「服务已标记为删除」而失败，目录也会因文件被占用删不掉——优雅停服后
-    // 强杀残留进程，等句柄释放再注销
+    // 应用整体管理员：全部步骤纯 Rust 分步执行（原「一次 UAC 复合脚本」）。
+    // 各段在对象不存在时报错无碍——成败以执行后的重探为准。
     let proc_image = if target == "mysql" {
         "mysqld.exe"
     } else {
         "redis-server.exe"
     };
-    parts.push(format!("taskkill /f /im {proc_image}"));
-    // ping 当 sleep：timeout 命令在部分非交互上下文会拒绝等待
-    parts.push("ping -n 3 127.0.0.1 >nul".to_string());
-    parts.push(format!("sc delete {svc}"));
-    if remove_data {
-        parts.push(format!("rmdir /s /q \"{install_dir}\""));
-        // MSI 版的数据/配置目录（MySQL Installer 默认落在 ProgramData）
-        parts.push(r#"rmdir /s /q "C:\ProgramData\MySQL""#.to_string());
-    }
-    let script = parts.join(" & ");
-    let run =
-        tokio::task::spawn_blocking(move || runas_wait("cmd.exe", &format!("/c {script}"))).await;
+    let install_dir2 = install_dir.clone();
+    let svc_step: &str = svc; // &'static str，Copy——闭包 move 与后续复核共用
+    let state_in = state.clone();
+    let run = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        // 1. MSI 静默卸载（msiexec 是 Windows 安装机制，程序本身必须执行）
+        for (_, g) in msi_entries.iter() {
+            let out = crate::win_cmd::std_cmd("msiexec")
+                .args(["/x", g, "/quiet", "/norestart"])
+                .output()
+                .map_err(|e| format!("msiexec 启动失败：{e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                state_in.log(format!(
+                    "MSI 卸载 {g} 退出码 {:?}：{err}",
+                    out.status.code()
+                ));
+            }
+        }
+        // 2. 停服务（SCM；不存在/已停止忽略）
+        let _ = crate::win_api::service_stop(svc_step);
+        // 3. 强杀残留进程（等价 taskkill /f /im）
+        crate::win_api::kill_image(proc_image);
+        // 4. 等句柄释放（原 ping -n 3 等价 3 秒）
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        // 5. 注销服务（原 sc delete）
+        let _ = crate::win_api::service_delete(svc_step);
+        // 6. 删目录（原 rmdir /s /q）
+        if remove_data {
+            let _ = std::fs::remove_dir_all(&install_dir2);
+            let _ = std::fs::remove_dir_all(r"C:\ProgramData\MySQL");
+        }
+        Ok(())
+    })
+    .await;
     match run {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => state.log(format!("清理命令返回：{e}（将以实际状态复核）")),
+        Ok(Err(e)) => state.log(format!("清理返回：{e}（将以实际状态复核）")),
         Err(e) => {
             finish(state, env_cache, false, format!("卸载任务异常：{e}")).await;
             return;
@@ -1151,19 +1168,35 @@ async fn run_java_uninstall(state: Arc<RepairState>, env_cache: EnvCache) {
     // 记录卸载前的托管主目录（删除后 managed_java_home 探测不到，PATH 清理要用）
     let managed_home_before = if managed { managed_java_home() } else { None };
     // 一次 UAC 内完成全部清理：MSI 静默逐条卸载 + 删平台目录 + 删用户级 JAVA_HOME
-    // （reg delete 在变量不存在时报错，无碍；成败以复核为准）
-    let mut parts: Vec<String> = entries
-        .iter()
-        .map(|(_, g)| format!("msiexec /x {g} /quiet /norestart"))
-        .collect();
-    parts.push(format!("rmdir /s /q \"{JDK_MANAGED_HOME}\""));
-    parts.push("reg delete HKCU\\Environment /v JAVA_HOME /f".to_string());
-    let script = parts.join(" & ");
-    let run =
-        tokio::task::spawn_blocking(move || runas_wait("cmd.exe", &format!("/c {script}"))).await;
+    // （JAVA_HOME 变量不存在时删除报错无碍；成败以复核为准）
+    // 应用整体管理员：MSI 卸载逐条直接执行 + 目录纯 Rust 删 + 注册表 winreg 删值
+    //（原「一次 UAC 复合脚本」——msiexec 是安装机制程序本身，其余全部内部）
+    let state_in = state.clone();
+    let run = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        for (_, g) in entries.iter() {
+            let out = crate::win_cmd::std_cmd("msiexec")
+                .args(["/x", g, "/quiet", "/norestart"])
+                .output()
+                .map_err(|e| format!("msiexec 启动失败：{e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                state_in.log(format!(
+                    "MSI 卸载 {g} 退出码 {:?}：{err}",
+                    out.status.code()
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(JDK_MANAGED_HOME);
+        // reg delete HKCU\Environment /v JAVA_HOME /f（winreg 纯 Rust 等价）
+        let _ = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .open_subkey("Environment")
+            .and_then(|k| k.delete_value("JAVA_HOME"));
+        Ok(())
+    })
+    .await;
     match run {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => state.log(format!("清理命令返回：{e}（将以实际状态复核）")),
+        Ok(Err(e)) => state.log(format!("清理返回：{e}（将以实际状态复核）")),
         Err(e) => {
             finish(state, env_cache, false, format!("卸载任务异常：{e}")).await;
             return;
@@ -1270,35 +1303,31 @@ async fn run_nginx_uninstall(
 
     state.patch(|j| j.stage = "uninstall".into());
 
-    // 安全闸门脚本（一次 UAC 内全部完成）：
-    // 1. net stop nginx —— 给 3s 让 pending 请求优雅退出（反代不能硬断）
-    // 2. taskkill /f /im nginx.exe —— 兜底：net stop 后进程还在 = 有人绕过服务跑 / 优雅退出没走通
-    // 3. sc delete nginx —— 注销服务
-    // 4. rmdir /s /q —— 删目录
-    //
-    // 没有服务注册时 net stop / sc delete 会报错但不影响（退出码不作数，成败以复核为准）
-    let mut parts: Vec<String> = Vec::new();
-    if svc_exists && svc_running {
-        parts.push(format!("net stop {svc}"));
-        // ping 当 sleep：timeout 命令在非交互上下文会拒绝等待
-        parts.push("ping -n 4 127.0.0.1 >nul".to_string());
-        state.log("服务运行中 → 先 stop 给 3s 让 pending 请求优雅退出…");
-    }
-    // 兜底：不管有没有服务，都杀进程（防止有人绕过服务直接双击 nginx.exe）
-    parts.push("taskkill /f /im nginx.exe 2>nul".to_string());
-    parts.push("ping -n 2 127.0.0.1 >nul".to_string());
-    if svc_exists {
-        parts.push(format!("sc delete {svc}"));
-    }
-    parts.push(format!("rmdir /s /q \"{install_dir}\""));
-
-    let script = parts.join(" & ");
-    state.log("请在 UAC 弹窗中点击「是」…");
-    let run =
-        tokio::task::spawn_blocking(move || runas_wait("cmd.exe", &format!("/c {script}"))).await;
+    // 安全闸门（应用整体管理员 → 纯 Rust 分步，原「一次 UAC 复合脚本」）：
+    // 1. SCM 停 nginx —— 给 pending 请求优雅退出（反代不能硬断）
+    // 2. kill_image nginx.exe —— 兜底：停服务后进程还在 = 有人绕过服务直接跑
+    // 3. SCM 注销服务
+    // 4. 纯 Rust 删目录
+    // 没有服务注册时 stop/delete 报错但不影响（成败以复核为准）
+    let dir_del = install_dir.clone();
+    let svc_step = svc.to_string();
+    let run = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if svc_exists && svc_running {
+            let _ = crate::win_api::service_stop(&svc_step);
+            std::thread::sleep(std::time::Duration::from_secs(4));
+        }
+        // 兜底：不管有没有服务，都杀进程（防止有人绕过服务直接双击 nginx.exe）
+        crate::win_api::kill_image("nginx.exe");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if svc_exists {
+            let _ = crate::win_api::service_delete(&svc_step);
+        }
+        std::fs::remove_dir_all(&dir_del).map_err(|e| format!("{e}（{dir_del}）"))
+    })
+    .await;
     match run {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => state.log(format!("清理命令返回：{e}（将以实际状态复核）")),
+        Ok(Err(e)) => state.log(format!("清理返回：{e}（将以实际状态复核）")),
         Err(e) => {
             finish(state, env_cache, false, format!("卸载任务异常：{e}")).await;
             return;
@@ -1495,8 +1524,8 @@ fn backup_mysql_before_delete(
         if !service_exists(svc) {
             return Err(format!("MySQL 服务 {svc} 不存在且端口未监听，无实例可备份"));
         }
-        runas_wait("cmd.exe", &format!("/c net start {svc}"))
-            .map_err(|e| format!("服务未运行且启动失败（UAC 取消？）：{e}"))?;
+        // 应用整体管理员：SCM 直接发起（原 net start UAC 脚本）
+        crate::win_api::service_start(svc).map_err(|e| format!("服务未运行且启动失败：{e}"))?;
         let mut up = false;
         for _ in 0..15 {
             if crate::ops::health::check_tcp("127.0.0.1", 3306, 800) {

@@ -797,7 +797,7 @@ fn force_stop_nginx() {}
 
 /// POST /api/env/repair/service —— 启动 / 停止平台注册的第三方服务。
 /// 分两类：
-/// - mysql/redis/java：Windows 服务，net start/stop（runas_wait 一次 UAC）
+/// - mysql/redis/java：Windows 服务，SCM API 直发（应用整体管理员，无提权脚本）
 /// - nginx：**不注册 Windows 服务**，由平台进程管理器托管——直接复用
 ///   orchestrator::start_with_deps / procs.stop（与服务运维面板同一套逻辑），
 ///   修复中心卡片上的启停按钮点了就能用，而不是甩一句「去别的面板」。
@@ -1844,7 +1844,7 @@ pub async fn service_action(
         "service_action",
         "service_request",
         &format!(
-            "target={} action={verb} 操作前={} （net start/stop 通道）",
+            "target={} action={verb} 操作前={} （SCM 直发通道）",
             req.target,
             if running_now {
                 "运行中"
@@ -1874,13 +1874,22 @@ pub async fn service_action(
             serde_json::json!({ "ok": true, "running": running_now, "message": "已是目标状态，无需操作" }),
         );
     }
-    let args = format!("{verb} {svc}");
     let label = format!(
         "{} 服务{}",
         crate::ops::resource::target_label(&req.target),
         if verb == "start" { "启动" } else { "停止" }
     );
-    let res = blocking(move || crate::ops::env_repair::runas_wait("net", &args)).await;
+    // 应用整体 requireAdministrator：直接 SCM API 发起，不经 cmd/net 提权脚本；
+    // 成败以下一步 service_running 复核为准（start 幂等、stop 容忍已停止）。
+    let svc_act = svc.clone();
+    let res = blocking(move || {
+        if verb == "start" {
+            crate::win_api::service_start(&svc_act)
+        } else {
+            crate::win_api::service_stop(&svc_act)
+        }
+    })
+    .await;
     match res {
         Ok(()) => {
             let svc2 = svc.clone();
@@ -1938,7 +1947,7 @@ pub async fn service_action(
             }
         }
         Err(e) => {
-            // 启动失败带出真实原因：net 命令输出（runas_wait 已含）+ MySQL 时
+            // 启动失败带出真实原因：SCM 错误 + MySQL 时附 error log 尾部
             // 附 error log 尾部（非正常关机的崩溃恢复错误都在那）
             let detail = service_error_detail(&state, &req.target, &req.action, &e);
             crate::debug_log::entry(
@@ -3217,25 +3226,18 @@ pub async fn repair_exec(
                 None => (cmd.clone(), String::new()),
             }
         };
-        let exe = exe.replace('\'', "''");
-        let rest = rest.replace('\'', "''");
-        let ps = if rest.is_empty() {
-            format!(
-                "$p = Start-Process -FilePath '{exe}' -Verb RunAs -Wait -PassThru; if ($p) {{ exit $p.ExitCode }} else {{ exit 1 }}"
-            )
-        } else {
-            format!(
-                "$p = Start-Process -FilePath '{exe}' -ArgumentList '{rest}' -Verb RunAs -Wait -PassThru; if ($p) {{ exit $p.ExitCode }} else {{ exit 1 }}"
-            )
-        };
+        // 应用整体管理员：直接执行（子进程继承 token）——原 Start-Process
+        // -Verb RunAs 提权脚本；raw_arg 保持参数串语义（无 shell 解释层）
+        let exe = exe.to_string();
+        let rest = rest.to_string();
         // 安装类命令可能持续数分钟（MySQL MSI / winget 下载），10 分钟硬超时兜底
-        let run = tokio::time::timeout(
-            std::time::Duration::from_secs(600),
-            crate::win_cmd::tokio_cmd("powershell")
-                .args(["-NoProfile", "-Command", &ps])
-                .kill_on_drop(true)
-                .output(),
-        )
+        let run = tokio::time::timeout(std::time::Duration::from_secs(600), async {
+            let mut c = crate::win_cmd::tokio_cmd(&exe);
+            if !rest.is_empty() {
+                c.raw_arg(&rest);
+            }
+            c.kill_on_drop(true).output().await
+        })
         .await;
         match run {
             Ok(Ok(out)) if out.status.success() => {

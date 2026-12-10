@@ -220,8 +220,8 @@ impl ProcManager {
 
     /// 停止服务（结束记录中的子进程及其整个进程树）。
     ///
-    /// - Windows：服务经 `cmd /C` 启动，用 `taskkill /T /F` 连进程树一起结束
-    ///   （`kill()` 只能杀 cmd.exe，java/nginx 等孙进程会变孤儿）。
+    /// - Windows：`kill_tree` 纯 Rust 收集后代逐个 TerminateProcess（原
+    ///   taskkill /T /F 语义——直接杀孙进程，java/nginx 不变孤儿）。
     /// - Unix：启动时为 shell 设了独立进程组（pgid == shell pid），这里用
     ///   `kill -KILL -<pgid>` 杀整组，`sh` 与其孙进程（java/nginx）一起退（P1-3）。
     pub fn stop(&self, id: &str) -> std::io::Result<()> {
@@ -559,57 +559,139 @@ impl ProcSnapshot {
     }
 
     /// Windows 全量命令行映射（懒加载，并发调用只初始化一次）。
+    /// 纯 Rust 实现：逐进程读 PEB → ProcessParameters → CommandLine
+    /// （Win32 内存 API），不再 spawn powershell（原方案启动秒级且偶发挂起，
+    /// 还依赖系统自带的 PowerShell）。
     #[cfg(target_os = "windows")]
     fn commandline_map(&self) -> &HashMap<u32, String> {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         self.cmdline.get_or_init(|| {
-            const TIMEOUT_MS: u64 = 5000;
-            let mut child = match Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    "Get-CimInstance Win32_Process | ForEach-Object { \"{0}`t{1}\" -f $_.ProcessId, $_.CommandLine }",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(_) => return HashMap::new(),
-            };
-            // 硬超时兜底：PowerShell 偶发挂起不能拖死整轮检测
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(TIMEOUT_MS);
-            let done = loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break true,
-                    Ok(None) if std::time::Instant::now() < deadline => {
-                        std::thread::sleep(std::time::Duration::from_millis(20))
-                    }
-                    _ => break false,
-                }
-            };
-            if !done {
-                let _ = child.kill();
-                let _ = child.wait();
-                return HashMap::new();
-            }
             let mut map = HashMap::new();
-            if let Some(out) = child.stdout.take() {
-                let text = std::io::read_to_string(out).unwrap_or_default();
-                for line in text.lines() {
-                    // 输出行："PID\t完整命令行"
-                    if let Some((pid, cmd)) = line.split_once('\t') {
-                        if let Ok(pid) = pid.trim().parse::<u32>() {
-                            map.insert(pid, cmd.to_string());
-                        }
-                    }
+            for pid in crate::win_api::all_pids() {
+                if let Some(cl) = read_process_command_line(pid) {
+                    map.insert(pid, cl);
                 }
             }
             map
         })
+    }
+}
+
+// NtQueryInformationProcess(ProcessBasicInformation)：拿目标进程 PEB 地址。
+// windows-sys 不导出 ntdll，此处按 ABI 手动声明（内核态稳定接口，跨版本不变）。
+#[cfg(target_os = "windows")]
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryInformationProcess(
+        process_handle: isize,
+        process_information_class: u32,
+        process_information: *mut core::ffi::c_void,
+        process_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+/// PROCESS_BASIC_INFORMATION（x64 布局，48 字节）。
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct ProcessBasicInformation {
+    exit_status: i32,
+    _pad: u32,
+    peb_base_address: usize,
+    affinity_mask: usize,
+    base_priority: i32,
+    _pad2: u32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
+
+/// UNICODE_STRING（x64 16 字节）。
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    _pad: u32,
+    buffer: usize,
+}
+
+/// 读单个进程的完整命令行（失败返回 None，绝不 panic——
+/// 受保护进程/权限不足/进程已退出都走这里）。
+/// 链路：OpenProcess(QUERY|VM_READ) → NtQueryInformationProcess → PEB+0x20
+/// 拿 ProcessParameters → +0x70 拿 CommandLine → ReadProcessMemory 读串。
+#[cfg(target_os = "windows")]
+fn read_process_command_line(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    const PROCESS_VM_READ: u32 = 0x0010;
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+        if h == 0 {
+            return None;
+        }
+        let mut pbi = std::mem::MaybeUninit::<ProcessBasicInformation>::zeroed();
+        let status = NtQueryInformationProcess(
+            h,
+            0, // ProcessBasicInformation
+            pbi.as_mut_ptr() as *mut _,
+            std::mem::size_of::<ProcessBasicInformation>() as u32,
+            std::ptr::null_mut(),
+        );
+        if status != 0 {
+            CloseHandle(h);
+            return None;
+        }
+        let pbi = pbi.assume_init();
+        // PEB.ProcessParameters（x64 偏移 0x20）
+        let mut params_addr: usize = 0;
+        let mut read: usize = 0;
+        if windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            h,
+            (pbi.peb_base_address + 0x20) as *const _,
+            &mut params_addr as *mut _ as *mut _,
+            std::mem::size_of::<usize>(),
+            &mut read,
+        ) == 0
+            || read < std::mem::size_of::<usize>()
+            || params_addr == 0
+        {
+            CloseHandle(h);
+            return None;
+        }
+        // RTL_USER_PROCESS_PARAMETERS.CommandLine（x64 偏移 0x70）
+        let mut us = std::mem::MaybeUninit::<UnicodeString>::zeroed();
+        if windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            h,
+            (params_addr + 0x70) as *const _,
+            us.as_mut_ptr() as *mut _,
+            std::mem::size_of::<UnicodeString>(),
+            &mut read,
+        ) == 0
+            || read < std::mem::size_of::<UnicodeString>()
+        {
+            CloseHandle(h);
+            return None;
+        }
+        let us = us.assume_init();
+        if us.length == 0 || us.buffer == 0 {
+            CloseHandle(h);
+            return Some(String::new());
+        }
+        let chars = us.length as usize / 2;
+        let mut buf = vec![0u16; chars];
+        let ok = windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            h,
+            us.buffer as *const _,
+            buf.as_mut_ptr() as *mut _,
+            us.length as usize,
+            &mut read,
+        );
+        CloseHandle(h);
+        if ok == 0 {
+            return None;
+        }
+        buf.truncate(read / 2);
+        String::from_utf16(&buf).ok()
     }
 }
 
@@ -798,17 +880,24 @@ fn apply_cwd(command: &mut Command, install_dir: &str) {
 #[allow(dead_code)]
 fn spawn_detached(cwd: &str, cmd: &str) -> std::io::Result<Child> {
     let mut command = if cfg!(target_os = "windows") {
-        let mut c = Command::new("cmd");
-        c.args(["/C", cmd]);
+        // 去 shell 化：run_cmd 全部是「程序 + 参数」（registry 无 shell 元字符），
+        // 直接 CreateProcess——原 `cmd /C` 依赖系统命令解释器（换环境易出问题）
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
-            // GUI 应用 spawn cmd /C 会弹黑色控制台框（nginx 启停首当其冲，
-            // 用户还会误关窗口连带杀掉服务进程），必须隐藏
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let (prog, rest) = super::env_repair::install::split_program_args(cmd);
+            let mut c = Command::new(prog);
+            if !rest.is_empty() {
+                c.raw_arg(rest);
+            }
             c.creation_flags(CREATE_NO_WINDOW);
+            c
         }
-        c
+        #[cfg(not(target_os = "windows"))]
+        {
+            unreachable!()
+        }
     } else {
         let mut c = Command::new("sh");
         c.args(["-c", cmd]);
@@ -842,16 +931,23 @@ fn spawn_detached_logged(cwd: &str, cmd: &str, log_path: &str) -> std::io::Resul
         .truncate(true)
         .open(log_path)?;
     let mut command = if cfg!(target_os = "windows") {
-        let mut c = Command::new("cmd");
-        c.args(["/C", cmd]);
+        // 去 shell 化：直接 CreateProcess（同 spawn_detached）
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
-            // 同 spawn_detached：隐藏控制台窗口，避免每次启停弹黑框
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let (prog, rest) = super::env_repair::install::split_program_args(cmd);
+            let mut c = Command::new(prog);
+            if !rest.is_empty() {
+                c.raw_arg(rest);
+            }
             c.creation_flags(CREATE_NO_WINDOW);
+            c
         }
-        c
+        #[cfg(not(target_os = "windows"))]
+        {
+            unreachable!()
+        }
     } else {
         let mut c = Command::new("sh");
         c.args(["-c", cmd]);
@@ -870,7 +966,10 @@ fn spawn_detached_logged(cwd: &str, cmd: &str, log_path: &str) -> std::io::Resul
         .spawn()
 }
 
-/// 按平台选择 shell 并以分离方式启动命令，stdout/stderr 合并写入 `log_path`。
+/// 按平台选择解释器并以分离方式启动命令，stdout/stderr 合并写入 `log_path`。
+/// Windows 上**保留 cmd /C**：本函数只服务 build_cmd（mvn/pnpm 等本身是
+/// .cmd 批处理，CreateProcess 无法直接执行）；服务启动（run_cmd 链路）已
+/// 全部走 no-shell 的 [`spawn_detached_logged`]。
 fn spawn_to_log(cwd: &str, cmd: &str, log_path: &str) -> std::io::Result<Child> {
     if let Some(parent) = std::path::Path::new(log_path).parent() {
         let _ = std::fs::create_dir_all(parent);

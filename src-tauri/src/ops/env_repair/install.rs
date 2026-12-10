@@ -161,8 +161,8 @@ async fn run_resource_install(
         msi_path
     };
     // installer_command 返回预置命令（"msiexec /i …" 或 "\"…\setup.exe" /S"），
-    // 按首 token 拆 (程序, 参数串) 交给 Start-Process 的 -FilePath/-ArgumentList
-    // （无 shell 解释层，无注入面）。
+    // 按首 token 拆 (程序, 参数串) 直接执行——应用整体 requireAdministrator，
+    // 子进程继承管理员 token，无需 Start-Process/UAC 提权脚本。
     let Some(cmd) = crate::ops::resource::installer_command(target, &msi_path) else {
         finish(
             state,
@@ -174,27 +174,24 @@ async fn run_resource_install(
         return;
     };
     let (program, args_part) = split_program_args(&cmd);
-    // PowerShell 单引号字面量转义（路径含单引号时防破坏命令结构）
-    let program = program.replace('\'', "''");
-    let args_part = args_part.replace('\'', "''");
+    let program = program.to_string();
+    let args_part = args_part.to_string();
     let pkg_name = std::path::Path::new(&msi_path)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| msi_path.clone());
     state.log(format!(
-        "正在启动 {pkg_name} 静默安装…请在弹出的 UAC 管理员确认框中点击「是」…"
+        "正在静默安装 {pkg_name}…（管理员上下文，无需确认框）"
     ));
     let install = tokio::task::spawn_blocking(move || {
-        let ps = if args_part.is_empty() {
-            format!("Start-Process -FilePath '{program}' -Verb RunAs -Wait")
-        } else {
-            format!(
-                "Start-Process -FilePath '{program}' -ArgumentList '{args_part}' -Verb RunAs -Wait"
-            )
-        };
-        crate::win_cmd::std_cmd("powershell")
-            .args(["-NoProfile", "-Command", &ps])
-            .output()
+        use std::os::windows::process::CommandExt;
+        let mut c = crate::win_cmd::std_cmd(&program);
+        // 参数串整体交给 CreateProcess（raw_arg，不经过 argv 重拼装），
+        // 与原 Start-Process -ArgumentList 的字符串语义一致
+        if !args_part.is_empty() {
+            c.raw_arg(&args_part);
+        }
+        c.output()
     })
     .await;
     match install {
@@ -203,11 +200,18 @@ async fn run_resource_install(
         }
         Ok(Ok(out)) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout_tail = {
+                let s = String::from_utf8_lossy(&out.stdout);
+                s.lines().rev().take(3).collect::<Vec<_>>().join(" | ")
+            };
             finish(
                 state,
                 env_cache,
                 false,
-                format!("安装执行失败（可能用户在 UAC 中点了取消）：{stderr}"),
+                format!(
+                    "安装执行失败（退出码 {:?}）：{stderr} {stdout_tail}",
+                    out.status.code()
+                ),
             )
             .await;
             return;
@@ -1573,71 +1577,6 @@ async fn run_jar_install(
     }
 }
 
-/// 控制台字节按 UTF-8 优先、GBK 兜底解码（net/cmd 在中文 Windows
-/// 输出 OEM 代码页，直接 from_utf8_lossy 会乱码看不出错误原因）。
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn decode_console(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.trim().to_string(),
-        Err(_) => encoding_rs::GBK.decode(bytes).0.trim().to_string(),
-    }
-}
-
-/// UAC 提权执行单条命令（程序 + 参数串），等待完成；返回 Err = 非零退出/取消。
-/// 非 Windows 恒 Err（dev 机上服务启停接口会如实报错）。
-///
-/// v0.3.21 起纯 Rust 提权（ShellExecuteExW runas），不经 PowerShell：
-/// ① UAC 取消/执行失败可精确区分（Win32 1223 vs 命令退出码）；
-/// ② 输出由脚本内重定向到日志文件再读回——Start-Process 不继承管道、
-///    输出全被吞掉（只见退出码不见原因）的问题根除；
-/// ③ 脚本窗口 SW_HIDE，无黑窗。
-pub fn runas_wait(exe: &str, args: &str) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::io::Read;
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let script_path = std::env::temp_dir().join(format!("dfy-ops-runas-{ts}.cmd"));
-        let log_path = std::env::temp_dir().join(format!("dfy-ops-runas-{ts}.log"));
-        // 括号包整条命令：uninstall 链路的 `A & B` 复合命令输出也整体重定向；
-        // 脚本按 GBK 写入（cmd 用 OEM 代码页读脚本，中文用户名路径不乱码）
-        let body = format!(
-            "@echo off\r\n({exe} {args}) > \"{}\" 2>&1\r\nexit /b %ERRORLEVEL%\r\n",
-            log_path.display()
-        );
-        std::fs::write(&script_path, encoding_rs::GBK.encode(&body).0)
-            .map_err(|e| format!("写入提权脚本失败：{e}"))?;
-        let code = crate::win_api::runas_script(&script_path);
-        // 无论成败都读回输出并清临时文件（输出是失败时唯一的真实原因）
-        let mut out = String::new();
-        if let Ok(mut f) = std::fs::File::open(&log_path) {
-            let mut buf = Vec::new();
-            if f.read_to_end(&mut buf).is_ok() {
-                out = decode_console(&buf);
-            }
-        }
-        let _ = std::fs::remove_file(&script_path);
-        let _ = std::fs::remove_file(&log_path);
-        let code = code?;
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(if out.is_empty() {
-                format!("命令执行失败（退出码 {code}，无输出）")
-            } else {
-                format!("命令执行失败（退出码 {code}）：{out}")
-            })
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (exe, args);
-        Err("该操作仅支持 Windows 目标机".into())
-    }
-}
-
 /// jar 体检（纯 Rust 读取，2026-12-09 与解压接管同批落地）：jar 即 zip，
 /// 用 zip crate 直接读成员内容，不再调系统 tar 抽取落盘临时目录——
 /// 读取失败（非标准 jar / 缺文件）只跳过不阻塞——体检是防线不是关卡。
@@ -2034,24 +1973,81 @@ fn configure_zip_target(target: &str, home: &str) -> Result<String, String> {
     }
 }
 
-/// 注册并启动 Windows 服务（清理旧服务 + 安装 + 启动合并为一次 UAC 提权，
-/// 避免用户连点三次确认框）。
+/// 注册并启动 Windows 服务（应用整体 requireAdministrator：SCM API 直接
+/// 操作 + 平台进程管理器清残留——不再经 cmd 复合脚本/提权）。
+/// 语义与原复合脚本一致：停旧服务 → 清进程 → 等端口释放 → 删旧注册 →
+/// 安装服务 → 启动。
 #[cfg(target_os = "windows")]
 fn register_and_start(target: &str, home: &str) -> Result<(), String> {
     let (svc, _port) = service_spec(target).unwrap();
-    let script = match target {
-        "mysql" => format!(
-            "net stop {svc} & taskkill /f /im mysqld.exe & ping -n 3 127.0.0.1 >nul & sc delete {svc} & \"{home}\\bin\\mysqld.exe\" --install {svc} --defaults-file=\"{}\" & net start {svc}",
-            mysql_ini_path(home)
+    let (image, install_cmd, args): (&str, Vec<String>, Option<Vec<String>>) = match target {
+        "mysql" => (
+            "mysqld.exe",
+            vec![
+                format!("{home}\\bin\\mysqld.exe"),
+                "--install".into(),
+                svc.into(),
+            ],
+            Some(vec![format!("--defaults-file={}", mysql_ini_path(home))]),
         ),
-        "redis" => format!(
-            "net stop {svc} & taskkill /f /im redis-server.exe & ping -n 3 127.0.0.1 >nul & sc delete {svc} & \"{home}\\redis-server.exe\" --service-install \"{}\" --service-name {svc} & net start {svc}",
-            redis_conf_path(home)
+        "redis" => (
+            "redis-server.exe",
+            vec![
+                format!("{home}\\redis-server.exe"),
+                "--service-install".into(),
+            ],
+            Some(vec![
+                redis_conf_path(home),
+                "--service-name".into(),
+                svc.into(),
+            ]),
         ),
         "nginx" => return Ok(()), // nginx 不走 Windows 服务注册，由平台进程管理器直接托管启停
         _ => return Err("该目标没有服务注册管线".into()),
     };
-    runas_wait("cmd.exe", &format!("/c {script}"))
+    // 1. 停旧服务（不存在/已停止都忽略，成败以下一步复核为准）
+    let _ = crate::win_api::service_stop(svc);
+    // 2. 清残留进程（等价 taskkill /f /im）
+    for _ in 0..20 {
+        let alive = crate::win_api::all_image_pids()
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case(image) && !v.is_empty());
+        if alive {
+            crate::win_api::kill_image(image);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        } else {
+            break;
+        }
+    }
+    // 3. 等端口释放（原 ping -n 3 等价 3 秒）
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    // 4. 删旧服务注册（原 sc delete；不存在忽略）
+    let _ = crate::win_api::service_delete(svc);
+    // 5. 安装服务（mysqld/redis-server 自带 --install/--service-install，必须执行程序本身）
+    let program = install_cmd[0].clone();
+    let mut c = crate::win_cmd::std_cmd(&program);
+    c.args(&install_cmd[1..]);
+    if let Some(extra) = args {
+        c.args(extra);
+    }
+    let out = c
+        .output()
+        .map_err(|e| format!("服务安装命令执行失败：{e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let err = if err.is_empty() {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        } else {
+            err
+        };
+        return Err(format!(
+            "服务安装失败（退出码 {:?}）：{err}",
+            out.status.code()
+        ));
+    }
+    // 6. 启动服务（成败以调用方 service_running 复核为准）
+    crate::win_api::service_start(svc)?;
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
