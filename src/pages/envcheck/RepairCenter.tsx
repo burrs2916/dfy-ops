@@ -854,10 +854,16 @@ export default function RepairCenter({
                       <>
                         {/* 每个服务一个页签：独占整页宽度，启停事件跟随服务展示，
                             不再所有卡片竖排 + 全局事件堆底（分不清是谁的事件）。
-                            页签名实时显示运行状态圆点（启停后 probeStatus 刷新即变色） */}
+                            页签名实时显示运行状态圆点（启停后 probeStatus 刷新即变色）。
+                            variant=scrollable + scrollButtons=auto：9 个服务全装后
+                            页签条超宽，两端自动出现 ‹ › 箭头按钮横向滚动（MUI 同时
+                            保证选中项自动滚进可视区），不再溢出没法点 */}
                         <Tabs
                           value={installedList.includes(instSvcTab) ? instSvcTab : installedList[0]}
                           onChange={(_, v: string) => setInstSvcTab(v)}
+                          variant="scrollable"
+                          scrollButtons="auto"
+                          allowScrollButtonsMobile
                           sx={{ "& .MuiTab-root": { textTransform: "none", minHeight: 44 } }}
                         >
                           {installedList.map((t) => (

@@ -1,7 +1,7 @@
 {
   "name": "dfy-ops",
   "private": true,
-  "version": "0.3.24",
+  "version": "0.3.25",
   "type": "module",
   "description": "DFY\u8fd0\u7ef4\u5e73\u53f0 - \u672c\u5730\u5f02\u6784\u670d\u52a1\u7684\u667a\u80fd\u8fd0\u7ef4\u63a7\u5236\u53f0",
   "scripts": {
