@@ -197,6 +197,8 @@ export default function EnvCheck() {
   const manualRefresh = useCallback(async () => {
     setRefreshing(true);
     setRefreshError(null);
+    // 手动「重新检查」= 用户显式要求更新：环境重探 + 安装痕迹同步真探
+    void useOpsStore.getState().probeInstalled(true);
     const ok = await refreshEnvAll();
     if (!ok) {
       setRefreshError("环境检测请求失败");

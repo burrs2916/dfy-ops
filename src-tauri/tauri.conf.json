@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "DFY运维平台",
-  "version": "0.3.18",
+  "productName": "DFY\u8fd0\u7ef4\u5e73\u53f0",
+  "version": "0.3.19",
   "identifier": "com.dfy.ops",
   "build": {
     "devUrl": "http://localhost:18720",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "DFY运维平台",
+        "title": "DFY\u8fd0\u7ef4\u5e73\u53f0",
         "width": 1280,
         "height": 820,
         "minWidth": 960,
@@ -43,8 +43,8 @@
         "displayLanguageSelector": false
       }
     },
-    "shortDescription": "DFY运维平台",
-    "longDescription": "统一管理 DFY 系列异构服务的智能运维控制台",
+    "shortDescription": "DFY\u8fd0\u7ef4\u5e73\u53f0",
+    "longDescription": "\u7edf\u4e00\u7ba1\u7406 DFY \u7cfb\u5217\u5f02\u6784\u670d\u52a1\u7684\u667a\u80fd\u8fd0\u7ef4\u63a7\u5236\u53f0",
     "resources": [
       "resource/jre/**/*"
     ]

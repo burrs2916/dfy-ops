@@ -1,10 +1,19 @@
 import { create } from "zustand";
 import { api } from "./api";
-import type { AppSettings, ServiceEnvReport, ServiceStatus } from "./types";
+import type { AppSettings, ServiceEnvReport, ServiceStatus, UninstallTargetStatus } from "./types";
 
 interface OpsState {
   services: ServiceStatus[];
   envMap: Record<string, ServiceEnvReport>;
+  /** 安装痕迹探测结果（待安装/已安装/远程部署列表）：首次进入修复中心探一次
+   *  并记下，切页返回直接复用零重探；只有状态更新（任务结束/启停/修复完成）
+   *  或手动「重新检查」才 force 重探——与 envMap 同一套缓存策略 */
+  installed: UninstallTargetStatus[];
+  installedProbed: boolean;
+  installedProbing: boolean;
+  /** 探测请求失败（后端未响应等）：与「未安装」区分，且不记入已探过（下次进入重试） */
+  installedProbeFailed: boolean;
+  probeInstalled: (force?: boolean) => Promise<void>;
   /** 应用启动后的首次检测是否完成——全局状态，切换页面不重置，返回总览不再重复探测 */
   bootstrapped: boolean;
   /** 全量刷新进行中（手动「刷新」/ 应用首次启动检测） */
@@ -36,6 +45,10 @@ interface OpsState {
 export const useOpsStore = create<OpsState>((set, get) => ({
   services: [],
   envMap: {},
+  installed: [],
+  installedProbed: false,
+  installedProbing: false,
+  installedProbeFailed: false,
   bootstrapped: false,
   loading: false,
   error: null,
@@ -44,6 +57,31 @@ export const useOpsStore = create<OpsState>((set, get) => ({
   setRedisConfigPending: (v) => set({ redisConfigPending: v }),
   eventBump: 0,
   bumpEvents: () => set((s) => ({ eventBump: s.eventBump + 1 })),
+  probeInstalled: async (force = false) => {
+    const s = get();
+    if (s.installedProbing) return; // in-flight 去重
+    if (!force && s.installedProbed) return; // 已探过：复用缓存，切页返回零重探
+    set({ installedProbing: true });
+    try {
+      const r = await api.uninstallStatus();
+      // 探测明细进 console：target/serviceInstalled/installDir 一目了然，
+      // probeVersion 用于核对探测数据出自哪个构建（排查「改了没生效」）
+      console.info(
+        "[ops] 安装痕迹探测 probeVersion=%s",
+        r.probeVersion ?? "?",
+        r.targets.map((x) => ({ t: x.target, installed: x.serviceInstalled, dir: x.installDir })),
+      );
+      set({
+        installed: r.targets,
+        installedProbed: true,
+        installedProbeFailed: false,
+        installedProbing: false,
+      });
+    } catch {
+      // 失败不记「已探过」：下次进入自动重试，不拿失败冒充结论
+      set({ installedProbeFailed: true, installedProbing: false });
+    }
+  },
   bootstrap: async () => {
     // 已检测过（应用启动后首次进入任意页面时完成）：直接复用缓存，
     // 切换页面 / 返回总览不再触发全量探测（此前每次 mount 都全量重探，
@@ -131,6 +169,8 @@ export function ensureRepairWatch(): void {
         repairWatchTimer = null;
         // 任务结束 = 状态更新（装了/卸了/部署了）→ 全量重检一次（envForce 真重探）
         void useOpsStore.getState().refreshAll({ envForce: true });
+        // 安装痕迹同步重探（待安装/已安装/远程部署列表跟随任务结果，切页也生效）
+        void useOpsStore.getState().probeInstalled(true);
         // 安装/卸载事件已落 ops_events.jsonl → 时间轴立即重取（每个事件都要看到）
         useOpsStore.getState().bumpEvents();
       }

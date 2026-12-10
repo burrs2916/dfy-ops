@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LinkifiedText } from "../../components/LinkifiedText";
 import {
   Alert,
@@ -74,10 +74,18 @@ export default function RepairCenter({
   onUninstall: (target: string, removeData: boolean) => void;
 }) {
   const resourceDir = useAppSettingsStore((s) => s.settings.resourceDir);
+  // 安装痕迹（待安装/已安装/远程部署）来自全局 store：首次进入探一次并记下，
+  // 切页返回直接复用零重探；只有状态更新（任务结束/启停/修复完成）或手动刷新才重探
+  const installed = useOpsStore((s) => s.installed);
+  // 检测中 = 正在探测，或还没探过且没失败（首帧不闪「未安装」，effect 随即触发探测）
+  const probing = useOpsStore(
+    (s) => s.installedProbing || (!s.installedProbed && !s.installedProbeFailed),
+  );
+  const probeFailed = useOpsStore((s) => s.installedProbeFailed);
+  const probeInstalled = useOpsStore((s) => s.probeInstalled);
   // dfy-backend 安装前配置确认弹窗（一键安装/重装先弹配置，确认后才真正安装）
   const [backendCfgOpen, setBackendCfgOpen] = useState(false);
   const [scan, setScan] = useState<ResourceScan | null>(null);
-  const [installed, setInstalled] = useState<UninstallTargetStatus[]>([]);
   // 卸载确认弹窗：target 待卸载组件；removeData 默认不勾（数据库数据不可恢复）
   const [uninstallTarget, setUninstallTarget] = useState<UninstallTargetStatus | null>(null);
   const [removeData, setRemoveData] = useState(false);
@@ -92,10 +100,6 @@ export default function RepairCenter({
   });
   // 启停事件时间轴刷新键：onServiceAction / 安装完成后递增
   const [eventRefresh, setEventRefresh] = useState(0);
-  // 安装痕迹首次探测中（Windows 上 sc/注册表扫描需 1-2 秒，先如实显示加载态）
-  const [probing, setProbing] = useState(true);
-  // 探测请求本身失败（后端未启动等）：与「未安装」区分开，避免误导一键安装
-  const [probeFailed, setProbeFailed] = useState(false);
 
   // 进入修复中心 / 目录配置变化 / 任务结束时：扫资源目录 + 探测安装痕迹
   useEffect(() => {
@@ -117,36 +121,26 @@ export default function RepairCenter({
     }
   }, [resourceDir]);
 
-  /** 安装痕迹探测（可手动重入：服务启停 / 导入后即时刷新状态） */
-  const probeStatus = useCallback(() => {
-    setProbing(true);
-    api
-      .uninstallStatus()
-      .then((s) => {
-        // 探测明细进 console：target/serviceInstalled/installDir 一目了然，
-        // probeVersion 用于核对探测数据出自哪个构建（排查「改了没生效」）
-        console.info(
-          "[RepairCenter] 探测结果 probeVersion=%s",
-          s.probeVersion ?? "?",
-          s.targets.map((x: UninstallTargetStatus) => ({
-            t: x.target,
-            installed: x.serviceInstalled,
-            dir: x.installDir,
-          })),
-        );
-        setInstalled(s.targets);
-        setProbeFailed(false);
-      })
-      .catch(() => {
-        setInstalled([]);
-        setProbeFailed(true);
-      })
-      .finally(() => setProbing(false));
-  }, []);
+  /** 安装痕迹刷新：force=true 用于状态更新后（启停/修复完成），必须真探；
+   *  force=false 仅首次（store 未探过）才探，切页返回复用缓存 */
+  const probeStatus = useCallback(
+    (force = false) => {
+      void probeInstalled(force);
+    },
+    [probeInstalled],
+  );
 
+  // 进入修复中心：首次探一次并记下（store 缓存），切页返回零重探；
+  // 任务进行中不探，任务结束（状态更新）才 force 真探
+  const wasRunning = useRef(false);
   useEffect(() => {
-    if (repairRunning) return; // 任务进行中不探（结束时会再刷）
-    probeStatus();
+    if (repairRunning) {
+      wasRunning.current = true;
+      return;
+    }
+    const force = wasRunning.current; // 任务刚结束 = 状态更新，必须真探
+    wasRunning.current = false;
+    probeStatus(force);
     // 安装/卸载等任务结束 → 事件时间轴同步刷新（自动启动等 installer 事件已留痕）
     setEventRefresh((k) => k + 1);
   }, [repairRunning, probeStatus]);
@@ -185,7 +179,7 @@ export default function RepairCenter({
         setSnack({ open: true, msg: e instanceof Error ? e.message : String(e), severity: "error" });
       } finally {
         setBusyOps(null);
-        probeStatus();
+        probeStatus(true); // 启停 = 状态更新：安装痕迹真探
         setEventRefresh((k) => k + 1);
         // 全局联动：概览/服务运维/顶栏同吃 ops store，启停后立刻同步该服务状态，
         // 避免「修复中心已停止、切个页面还显示运行中」的陈旧提示
@@ -240,7 +234,7 @@ export default function RepairCenter({
       setSnack({ open: true, msg: e instanceof Error ? e.message : String(e), severity: "error" });
     } finally {
       setBusyOps(null);
-      probeStatus();
+      probeStatus(true); // 环境变量变了 = 状态更新：安装痕迹真探
       // 环境变量变了 → 环境问题列表联动重检（Java 项翻绿），不等用户手动复检
       void useOpsStore.getState().refreshEnvAll();
     }
