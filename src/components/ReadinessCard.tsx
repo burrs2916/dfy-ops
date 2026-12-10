@@ -12,6 +12,7 @@ import {
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../api";
+import { accessUrl } from "../access";
 import type { ServiceEnvReport, ServiceStatus } from "../types";
 
 type Tone = "success" | "warning" | "error";
@@ -399,7 +400,7 @@ export default function ReadinessCard({
             </Button>
           </Stack>
           <Typography variant="caption" color="text.secondary">
-            平台页面即业务系统入口（http://localhost/）——装完即可直接使用，无需手动敲地址。
+            平台页面即业务系统入口（{accessUrl("nginx") ?? "http://localhost/"}）——装完即可直接使用，无需手动敲地址。
           </Typography>
         </Stack>
       )}

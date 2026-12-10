@@ -214,16 +214,50 @@ pub fn site_port() -> u16 {
     effective_port(Path::new(&dir))
 }
 
-/// 安装期端口预检：在候选端口里找第一个能绑定的（bind 测试后立即释放）。
-/// 返回 (选定端口, 是否从 80 换出)。Windows 上 80 常落在 Hyper-V/WSL 的
-/// excluded port range（2026-12-09 生产实测 10013 拒绝），装前预检 + 自动换端口，
-/// 不再让 nginx 起不来拖死整条链路（gateway-console 的 nginx -t 校验连带失败）。
+/// 安装期端口预检：**80 是站点标准端口，优先坚持用它**。
+///
+/// 80 不可绑时先强杀占用进程（应用已 requireAdministrator，有权杀）再重测——
+/// 普通服务占 80（IIS/Apache/别的 nginx 等）杀掉即恢复 80，不再一冲突就换端口
+/// （换端口曾导致访问地址全链路跟着变，用户以为前端坏了）。
+/// 杀完仍不可绑才降级换端口：Hyper-V/WSL excluded port range、http.sys（pid 4）
+/// 这类系统持有者杀不掉（无 LISTENING 进程或内核保留），只能换。
+/// 返回 (选定端口, 是否从 80 换出)。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn pick_listen_port() -> (u16, bool) {
-    const CANDIDATES: [u16; 6] = [80, 8080, 8081, 8088, 8888, 18080];
-    for (i, p) in CANDIDATES.iter().enumerate() {
-        if port_bindable(*p) {
-            return (*p, i > 0);
+    const CANDIDATES: [u16; 5] = [8080, 8081, 8088, 8888, 18080];
+    if !port_bindable(80) {
+        let killed = crate::ops::process::kill_port_occupants(80);
+        if !killed.is_empty() {
+            crate::debug_log::entry(
+                crate::debug_log::APP_SCOPE,
+                "INFO",
+                "install_prepare",
+                "kill_port_80",
+                &format!("80 被占用，已强杀占用进程 {killed:?}，坚持使用 80"),
+            );
+        }
+        // kill 返回到 TCP 表释放有短暂延迟：轮询等一小段时间再判
+        for _ in 0..30 {
+            if port_bindable(80) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    if port_bindable(80) {
+        return (80, false);
+    }
+    // 80 杀完仍不可绑（系统保留区间/内核持有）：降级候选端口
+    for p in CANDIDATES {
+        if port_bindable(p) {
+            crate::debug_log::entry(
+                crate::debug_log::APP_SCOPE,
+                "WARN",
+                "install_prepare",
+                "port_80_unusable",
+                &format!("80 无法绑定（系统保留/占用且杀不掉），改用 {p}"),
+            );
+            return (p, true);
         }
     }
     // 全候选被占（极端）：仍回 80——如实让启动失败带回原因，不静默乱选

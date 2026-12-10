@@ -25,6 +25,7 @@ import DescriptionIcon from "@mui/icons-material/Description";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import UndoIcon from "@mui/icons-material/Undo";
 import { api } from "../api";
+import { useOpsStore } from "../store";
 import type { NginxConfig, ExternalConfigResponse, ExternalConfigWriteResult } from "../types";
 import { MONO_STACK } from "../theme";
 
@@ -45,6 +46,15 @@ const EMPTY: NginxConfig = {
   accessLog: "",
   errorLog: "",
 };
+
+/** 把 nginx 实际 listen 同步进全局 store——dfy-ui/nginx 的访问地址
+ *  （access.ts siteUrl）立即跟随：读取/保存后卡片与文案不再指向旧端口。 */
+function syncSitePort(listenPort: string | undefined): void {
+  const p = Number(listenPort);
+  if (Number.isInteger(p) && p >= 1 && p <= 65535) {
+    useOpsStore.getState().setSitePort(p);
+  }
+}
 
 /** 配置分组卡片：图标圆底 + 标题 + 一句话说明 + 字段区 */
 function ConfCard({
@@ -140,6 +150,7 @@ export default function NginxConfigPanel({ serviceId }: { serviceId: string }) {
       const loaded = (r.config as unknown as NginxConfig) ?? EMPTY;
       setCfg(loaded);
       setSaved(loaded);
+      syncSitePort(loaded.listenPort);
       // 端口绑定联动：读后端外部配置的实际 serverPort，供反代端口一致性提示。
       try {
         const b = await api.getExternalConfig("dfy-backend");
@@ -168,6 +179,7 @@ export default function NginxConfigPanel({ serviceId }: { serviceId: string }) {
       if (r.ok) {
         // 写盘成功 → 当前表单即成为新基线；热加载结果顺带刷新运行状态角标
         setSaved({ ...cfg });
+        syncSitePort(cfg.listenPort);
         setMsg({ severity: "success", text: r.hint ?? "已写入 nginx.conf。" });
         void refreshRunning();
       } else {

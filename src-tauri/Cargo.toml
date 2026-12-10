@@ -1,6 +1,6 @@
 [package]
 name = "dfy-ops"
-version = "0.3.22"
+version = "0.3.23"
 description = "DFY运维平台"
 authors = ["DFY"]
 edition = "2021"

@@ -5,6 +5,8 @@
  * services.toml 自定义服务按 kind 兜底推导；两边都没有则返回 null（不硬编造地址）。
  */
 
+import { useOpsStore } from "./store";
+
 interface Known {
   /** 浏览器地址（http 服务才有） */
   url?: string;
@@ -14,12 +16,15 @@ interface Known {
   ports?: number[];
   /** url 之后补充的附加访问信息（如随服务捆绑启动的其他控制台） */
   extra?: string;
+  /** 地址跟随 nginx 实际 listen（dfy-ui/nginx 由 nginx 直出，端口可在配置中心改）：
+   *  true 时 url 取 siteUrl() 动态拼装，不使用下面的静态值 */
+  site?: boolean;
 }
 
 const KNOWN: Record<string, Known> = {
   "gateway-console": { url: "http://localhost:4200/", how: "边缘网关控制台", ports: [4200] },
-  "dfy-ui": { url: "http://localhost/", how: "云端管理控制台", ports: [80] },
-  nginx: { url: "http://localhost/", how: "前端站点入口", ports: [80] },
+  "dfy-ui": { url: "http://localhost/", how: "云端管理控制台", ports: [80], site: true },
+  nginx: { url: "http://localhost/", how: "前端站点入口", ports: [80], site: true },
   "edge-conductor": {
     // 后端 API（8084/8085）：不进 BROWSER_PAGES，不对用户暴露
     url: "http://localhost:8084/",
@@ -33,9 +38,19 @@ const KNOWN: Record<string, Known> = {
   "dfy-spatial": { how: "桌面应用：从桌面 / 开始菜单图标打开" },
 };
 
+/** 站点入口地址：跟随 nginx 实际 listen（store.sitePort，启动/刷新时读 nginx.conf）。
+ *  80 是默认端口省略书写（http://localhost/），改过端口（80→88 等）则带端口——
+ *  再出现「配置中心改了端口、卡片还指向 80」的假地址。 */
+function siteUrl(): string {
+  const p = useOpsStore.getState().sitePort;
+  return p === 80 ? "http://localhost/" : `http://localhost:${p}/`;
+}
+
 /** 服务的浏览器地址（有才有）；批量启动时用来汇总「可访问：…」。 */
 export function accessUrl(id: string): string | null {
-  return KNOWN[id]?.url ?? null;
+  const k = KNOWN[id];
+  if (!k) return null;
+  return k.site ? siteUrl() : (k.url ?? null);
 }
 
 /** 卡片常驻展示用的地址条目：url=浏览器页面（点击打开）；text=非网页地址（点击复制）。 */
@@ -65,8 +80,9 @@ export function accessLinks(
   }
   if (id === "mysql") return [{ label: "MySQL 数据库", text: "127.0.0.1:3306" }];
   const known = KNOWN[id];
-  if (known?.url) {
-    const out: AccessLink[] = BROWSER_PAGES.has(id) ? [{ label: known.how, url: known.url }] : [];
+  const knownUrl = known ? (known.site ? siteUrl() : known.url) : undefined;
+  if (knownUrl) {
+    const out: AccessLink[] = BROWSER_PAGES.has(id) ? [{ label: known!.how, url: knownUrl }] : [];
     return out;
   }
   const kind = opts?.kind ?? "";

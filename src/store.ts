@@ -22,6 +22,11 @@ interface OpsState {
   lastUpdate: Date | null;
   /** 修复中心问题项「去连接配置」→ Redis 管理页：落地后自动弹出连接配置（一次性） */
   redisConfigPending: boolean;
+  /** nginx 实际监听端口（读 nginx.conf 的 listen，单一事实源在后端）：
+   *  dfy-ui/nginx 的访问地址由它拼装——用户在配置中心改端口（80→88 等）
+   *  后卡片/文案立即跟随，不再写死 80。默认 80（未装/未读到时兜底）。 */
+  sitePort: number;
+  setSitePort: (p: number) => void;
   /** 应用启动时检测一次；已检测过则直接复用缓存（页面切换零开销） */
   bootstrap: () => Promise<void>;
   /** 手动「刷新全部」：状态 + 环境 + 时间戳（状态与环境并行探测） */
@@ -57,6 +62,8 @@ export const useOpsStore = create<OpsState>((set, get) => ({
   error: null,
   lastUpdate: null,
   redisConfigPending: false,
+  sitePort: 80,
+  setSitePort: (p) => set({ sitePort: p }),
   setRedisConfigPending: (v) => set({ redisConfigPending: v }),
   eventBump: 0,
   bumpEvents: () => set((s) => ({ eventBump: s.eventBump + 1 })),
@@ -100,15 +107,27 @@ export const useOpsStore = create<OpsState>((set, get) => ({
       // 状态与环境并行：二者都是后端全量探测，串行要等两份时间；
       // 环境默认 force=false（持久缓存直接返回，进页面零等待）——只有
       // 状态更新（安装/卸载/启停/手动刷新）才 envForce=true 真重探
-      const [services, envList] = await Promise.all([
+      const [services, envList, sitePort] = await Promise.all([
         api.listServices(),
         api.envCheckAll(opts?.envForce === true),
+        // nginx 实际 listen（配置中心改端口后访问地址跟随）：单读一次 conf，
+        // 失败/未装保持现值（默认 80），不阻塞全量刷新
+        api
+          .getExternalConfig("nginx")
+          .then((r) => {
+            const p = Number(
+              (r.config as unknown as { listenPort?: string } | null)?.listenPort,
+            );
+            return Number.isInteger(p) && p >= 1 && p <= 65535 ? p : 80;
+          })
+          .catch(() => null),
       ]);
       const envMap: Record<string, ServiceEnvReport> = {};
       envList.forEach((r) => (envMap[r.id] = r));
       set({
         services,
         envMap,
+        ...(sitePort != null ? { sitePort } : {}),
         loading: false,
         bootstrapped: true,
         lastUpdate: new Date(),
