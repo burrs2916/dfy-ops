@@ -83,14 +83,10 @@ impl RepairState {
     }
 }
 
-/// nginx.exe 是否在跑（tasklist；安装自动启动复核与运维层共用，状态同源）。
+/// nginx.exe 是否在跑（Rust 进程快照；安装自动启动复核与运维层共用，状态同源）。
 #[cfg(target_os = "windows")]
 pub fn nginx_running() -> bool {
-    crate::win_cmd::std_cmd("tasklist")
-        .args(["/fi", "imagename eq nginx.exe", "/fo", "csv", "/nh"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("nginx.exe"))
-        .unwrap_or(false)
+    crate::win_api::image_running("nginx.exe")
 }
 
 /// 非 Windows（dev 机）：无 nginx 进程托管，恒 false。

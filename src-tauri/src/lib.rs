@@ -2,6 +2,9 @@ mod api;
 mod debug_log;
 mod ops;
 pub mod ops_events;
+// win_api 调用点均在 cfg(windows) 分支：开发机（macOS）上整体视为未使用
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod win_api;
 mod win_cmd;
 
 #[cfg(test)]
@@ -136,19 +139,11 @@ fn enforce_single_instance() {
     let me = std::process::id();
 
     let list = || -> Vec<String> {
-        let filter = format!("IMAGENAME eq {name}");
-        let out = crate::win_cmd::std_cmd("tasklist")
-            .args(["/FI", filter.as_str(), "/FO", "CSV", "/NH"])
-            .output();
-        let Ok(out) = out else {
-            return Vec::new();
-        };
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            // CSV: "name.exe","1234","Console",... —— 取第二列 pid，排除自己
-            .filter_map(|l| l.split(',').nth(1))
-            .map(|p| p.trim_matches('"').trim().to_string())
-            .filter(|p| p.parse::<u32>().map(|n| n != me).unwrap_or(false))
+        crate::win_api::image_pids(name)
+            .into_iter()
+            // 排除自己
+            .filter(|&p| p != me)
+            .map(|p| p.to_string())
             .collect()
     };
 
@@ -160,9 +155,9 @@ fn enforce_single_instance() {
         debug_log::write(&format!(
             "[single-instance] 检测到同名残留实例 pid={pid}（{name}），强制结束"
         ));
-        let _ = crate::win_cmd::std_cmd("taskkill")
-            .args(["/F", "/PID", pid.as_str()])
-            .output();
+        if let Ok(p) = pid.parse::<u32>() {
+            let _ = crate::win_api::kill_tree(p);
+        }
     }
     // 有界等待退干净：僵尸窗口没退就开新窗会重现「叠窗 + 未响应」
     let deadline = Instant::now() + Duration::from_secs(3);

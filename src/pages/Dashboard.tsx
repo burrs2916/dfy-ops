@@ -380,8 +380,9 @@ export default function Dashboard() {
             void api
               .start(id)
               .then(() => refreshServices([id]))
-              // 启动 = 显式事件：后台追加一次全量环境重检（依赖本服务的卡片同步）
-              .then(() => { void refreshEnvAll(); })
+              // 启动 = 显式事件：局部重探该服务环境（依赖本服务的卡片同步，
+              // 后端自动扩展），不全量刷新
+              .then(() => { void useOpsStore.getState().refreshEnvFor([id]); })
               .then(() => {
                 // 访问地址由服务卡片常驻展示，成功提示不再夹带链接
                 setSnack({ open: true, msg: "启动完成", severity: "success" });

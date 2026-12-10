@@ -419,16 +419,7 @@ pub fn launch_app_detached(exe: &std::path::Path) -> Result<(), String> {
 pub fn image_running(img: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
-        crate::win_cmd::std_cmd("tasklist")
-            .args(["/fi", &format!("imagename eq {img}"), "/fo", "csv", "/nh"])
-            .output()
-            // GBK 解码：中文映像名（productName 型进程）不乱码、不失配
-            .map(|o| {
-                crate::ops::appdetect::decode_console_output(&o.stdout)
-                    .lines()
-                    .any(|l| l.contains(img))
-            })
-            .unwrap_or(false)
+        crate::win_api::image_running(img)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -442,39 +433,9 @@ pub fn image_running(img: &str) -> bool {
 /// 仅 Windows；非 Windows 恒 None。
 #[cfg(target_os = "windows")]
 pub(crate) fn port_holder(port: u16) -> Option<(u32, String)> {
-    let out = crate::win_cmd::std_cmd("netstat")
-        .args(["-ano", "-p", "tcp"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let needle = format!(":{port}");
-    let mut pid: Option<u32> = None;
-    for line in text.lines() {
-        // 形如  TCP    0.0.0.0:80    0.0.0.0:0    LISTENING    1234
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 5
-            && cols[3].eq_ignore_ascii_case("LISTENING")
-            && cols[1].ends_with(&needle)
-        {
-            if let Ok(p) = cols[4].parse::<u32>() {
-                pid = Some(p);
-                break;
-            }
-        }
-    }
-    let pid = pid?;
-    let name = crate::win_cmd::std_cmd("tasklist")
-        .args(["/fi", &format!("pid eq {pid}"), "/fo", "csv", "/nh"])
-        .output()
-        .ok()
-        // GBK 解码：占用进程是中文名时展示不乱码
-        .map(|o| crate::ops::appdetect::decode_console_output(&o.stdout))
-        .and_then(|s| {
-            s.lines()
-                .next()
-                .and_then(|l| l.split(',').next().map(|f| f.trim_matches('"').to_string()))
-        })
-        .filter(|n| !n.is_empty() && !n.contains("INFO:"))
+    // Rust TCP 表直查 LISTENING 占用者 + 进程快照反查名（原 netstat/tasklist 文本解析）
+    let pid = crate::win_api::listening_port_pids(port).first().copied()?;
+    let name = crate::win_api::image_of_pid(pid)
         .unwrap_or_else(|| "System（通常是 IIS/HTTP.sys，请在「启用或关闭 Windows 功能」中关闭 IIS，或改用其他端口）".into());
     Some((pid, name))
 }
@@ -789,14 +750,12 @@ fn nginx_signal_stop(install_dir: &str) {
 }
 
 /// nginx 停止兜底（Windows）：轮询确认（~3s，给优雅退出留时间）→ 仍残留则
-/// 按镜像名 taskkill 连 worker 树清场（nginx.exe 由平台独占托管，镜像级清理
+/// 按镜像名清进程树（nginx.exe 由平台独占托管，镜像级清理
 /// 安全）。procs.stop 只杀「平台句柄对应的那棵树」，看门狗自动拉起或多实例
-/// 场景下的 nginx.exe 不在树里（实测：taskkill 成功后探测仍 running=true，
-/// 二次点停止时句柄已回收连 taskkill 都不再执行）。
+/// 场景下的 nginx.exe 不在树里（实测：清场成功后探测仍 running=true，
+/// 二次点停止时句柄已回收连清场都不再执行）。
 #[cfg(target_os = "windows")]
 fn force_stop_nginx() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     for n in 1..=6 {
         if !image_running("nginx.exe") {
             crate::debug_log::entry(
@@ -817,29 +776,13 @@ fn force_stop_nginx() {
         "nginx_poll_timeout",
         "优雅停止 3s 后仍有 nginx.exe 残留，进入镜像级清场",
     );
-    let out = std::process::Command::new("taskkill")
-        .args(["/IM", "nginx.exe", "/T", "/F"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let n = crate::win_api::kill_image("nginx.exe");
     crate::debug_log::entry(
         crate::ops::process::PROC_SCOPE,
-        if out.as_ref().map(|o| o.status.success()).unwrap_or(false) {
-            "INFO"
-        } else {
-            "WARN"
-        },
+        if n > 0 { "INFO" } else { "WARN" },
         "stop",
         "nginx_killall",
-        &format!(
-            "taskkill /IM nginx.exe 兜底：{}",
-            out.as_ref()
-                .map(|o| String::from_utf8_lossy(&o.stdout)
-                    .trim()
-                    .chars()
-                    .take(80)
-                    .collect::<String>())
-                .unwrap_or_else(|e| format!("调用失败：{e}"))
-        ),
+        &format!("nginx.exe 镜像级清场：结束 {n} 个进程树"),
     );
 }
 

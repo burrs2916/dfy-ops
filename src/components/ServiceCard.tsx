@@ -47,7 +47,7 @@ function envChip(env?: ServiceEnvReport) {
 export function ServiceCard({ s, env }: { s: ServiceStatus; env?: ServiceEnvReport }) {
   const navigate = useNavigate();
   const refreshServices = useOpsStore((st) => st.refreshServices);
-  const refreshEnvAll = useOpsStore((st) => st.refreshEnvAll);
+  const refreshEnvFor = useOpsStore((st) => st.refreshEnvFor);
   const [busy, setBusy] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -68,7 +68,8 @@ export function ServiceCard({ s, env }: { s: ServiceStatus; env?: ServiceEnvRepo
         setInfoMsg(`${label}成功`);
       }
       await refreshServices([s.id, ...s.dependsOn]);
-      void refreshEnvAll();
+      // 启停 = 状态更新：局部重探本服务环境（后端自动扩展依赖它的目标）
+      void refreshEnvFor([s.id]);
     } catch (e) {
       setErrMsg(`${label}失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {

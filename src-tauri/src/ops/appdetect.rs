@@ -183,16 +183,7 @@ pub fn is_app_running(process_names: &[String]) -> bool {
         for name in process_names {
             let base = name.trim().trim_matches('"');
             for cand in [base.to_string(), format!("{base}.exe")] {
-                let hit = crate::win_cmd::std_cmd("tasklist")
-                    .args(["/fi", &format!("imagename eq {cand}"), "/fo", "csv", "/nh"])
-                    .output()
-                    .map(|o| {
-                        let text = decode_console_output(&o.stdout);
-                        let cand_l = cand.to_lowercase();
-                        text.lines().any(|l| l.to_lowercase().contains(&cand_l))
-                    })
-                    .unwrap_or(false);
-                if hit {
+                if crate::win_api::image_running(&cand) {
                     return true;
                 }
             }
@@ -206,42 +197,17 @@ pub fn is_app_running(process_names: &[String]) -> bool {
     }
 }
 
-/// tasklist 等控制台工具的输出按 OEM 代码页编码（中文 Windows = GBK）：
-/// 中文进程名（如桌面应用 productName 是中文时）经 from_utf8_lossy 会解成
-/// 乱码导致 contains 匹配失败，「运行中」永远探不到。按 UTF-8 → UTF-16LE
-/// 启发 → GBK 顺序解码，ASCII 输出不受影响。
-/// pub(crate)：image_running / port_holder 等所有 tasklist 解析点共用，杜绝同类乱码。
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn decode_console_output(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
-    }
-    // UTF-16LE 启发：偶数长度且奇数位大量为 0（GBK/ASCII 文本不会出现）
-    let odd_zeros = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
-    let pairs = bytes.len() / 2;
-    if pairs > 0 && odd_zeros * 2 > pairs {
-        return encoding_rs::UTF_16LE.decode(bytes).0.into_owned();
-    }
-    encoding_rs::GBK.decode(bytes).0.into_owned()
-}
-
-/// 结束应用进程（taskkill /IM /T /F，含 .exe 变体）。返回是否执行过结束动作
+/// 结束应用进程（Rust 进程树强杀，含 .exe 变体）。返回是否执行过结束动作
 /// （进程本来就没跑 = false，调用方据此写日志）。卸载前置关闭 / 停止按钮共用。
 pub fn kill_app_processes(process_names: &[String]) -> bool {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut acted = false;
         for name in process_names {
             let base = name.trim().trim_matches('"');
             for cand in [base.to_string(), format!("{base}.exe")] {
-                let out = std::process::Command::new("taskkill")
-                    .args(["/IM", &cand, "/T", "/F"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
-                // 非零退出通常 = 该映像没在跑（ERROR 1287），不算失败
-                if out.as_ref().map(|o| o.status.success()).unwrap_or(false) {
+                // 非零结果 = 至少杀掉一个进程树；没在跑 = 0，不算失败
+                if crate::win_api::kill_image(&cand) > 0 {
                     acted = true;
                 }
             }

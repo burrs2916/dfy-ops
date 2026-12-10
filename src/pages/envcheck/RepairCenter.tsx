@@ -184,8 +184,8 @@ export default function RepairCenter({
         // 全局联动：概览/服务运维/顶栏同吃 ops store，启停后立刻同步该服务状态，
         // 避免「修复中心已停止、切个页面还显示运行中」的陈旧提示
         void useOpsStore.getState().refreshServices([target]);
-        // 启停 = 显式事件：追加一次全量环境重检（依赖该服务的卡片同步翻绿/翻红）
-        void useOpsStore.getState().refreshEnvAll();
+        // 启停 = 显式事件：局部重探该服务环境（依赖它的目标后端自动扩展）
+        void useOpsStore.getState().refreshEnvFor([target]);
       }
     },
     [probeStatus],
@@ -235,8 +235,8 @@ export default function RepairCenter({
     } finally {
       setBusyOps(null);
       probeStatus(true); // 环境变量变了 = 状态更新：安装痕迹真探
-      // 环境变量变了 → 环境问题列表联动重检（Java 项翻绿），不等用户手动复检
-      void useOpsStore.getState().refreshEnvAll();
+      // 环境变量变了 → 局部重探 java 环境（依赖 java 的目标后端自动扩展），不等用户手动复检
+      void useOpsStore.getState().refreshEnvFor(["java"]);
     }
   }, [probeStatus]);
 

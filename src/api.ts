@@ -148,10 +148,18 @@ export const api = {
   diagnosis: () => request<DiagnosisResponse>("/api/diagnosis"),
   envCheck: (id: string) =>
     request<ServiceEnvReport>(`/api/services/${id}/env`),
-  // force：跳过后端 60s 缓存强制重探——手动刷新/轮询都要新数据，
-  // 否则刚修完环境点「重新检查」会看到缓存里的旧结论
-  envCheckAll: (force = false) =>
-    request<ServiceEnvReport[]>(`/api/env${force ? "?force=true" : ""}`),
+  // force：跳过后端缓存强制重探——手动刷新/轮询都要新数据，
+  // 否则刚修完环境点「重新检查」会看到缓存里的旧结论。
+  // targets：局部重探子集（状态更新场景）——只重探这些目标 + 依赖它们的目标，
+  // 其余服务吃缓存，不全量重探
+  envCheckAll: (force = false, targets?: string[]) =>
+    request<ServiceEnvReport[]>(
+      `/api/env?force=${force ? "true" : "false"}${
+        targets && targets.length > 0
+          ? `&targets=${encodeURIComponent(targets.join(","))}`
+          : ""
+      }`,
+    ),
   // 单服务组合刷新：后端一次进程快照同时返回状态与环境（启停后局部刷新用，
   // 原先 status+env 两个请求各采一份快照，Windows 上等待时间翻倍）
   refreshService: (id: string) =>

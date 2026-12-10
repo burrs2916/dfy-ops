@@ -254,10 +254,10 @@ export default function MySQLOps({ active, mysqlInstalled }: { active: boolean; 
         if (r.ok) flash(r.message ?? "操作成功", "success");
         else flash(r.error ?? "操作失败", "error");
         await refreshOverview();
-        // 启停 = 显式事件：同步全局 store 的 mysql 状态 + 追加一次全量环境重检
-        //（dfy-backend 等依赖 mysql 的卡片同步翻绿/翻红；无事件不自动重探）
+        // 启停 = 显式事件：同步全局 store 的 mysql 状态 + 局部重探 mysql 环境
+        //（dfy-backend 等依赖 mysql 的目标由后端自动扩展重探；不全量刷新）
         void useOpsStore.getState().refreshServices(["mysql"]);
-        void useOpsStore.getState().refreshEnvAll();
+        void useOpsStore.getState().refreshEnvFor(["mysql"]);
       } catch (e) {
         flash(`服务操作失败：${String(e)}`, "error");
       } finally {

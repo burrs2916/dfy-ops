@@ -2031,6 +2031,20 @@ pub async fn diagnostics_snapshot(State(state): State<Arc<AppState>>) -> Json<se
 pub struct EnvCheckQuery {
     #[serde(default)]
     force: bool,
+    /// 逗号分隔的目标子集（局部重探）：只重探这些目标 + 依赖它们的目标，
+    /// 其余服务保持缓存——状态更新（安装/启停）单点刷新不再全量重探
+    #[serde(default)]
+    targets: Option<String>,
+}
+
+/// 局部重探目标闭包：wanted ∪ {depends_on 命中 wanted 的目标}。
+/// 装完 mysql，依赖它的 dfy-backend 检查结论同样过期——一并重探。
+fn partial_recheck_ids(registry: &[ServiceDef], wanted: &[String]) -> Vec<String> {
+    registry
+        .iter()
+        .filter(|d| wanted.contains(&d.id) || d.depends_on.iter().any(|w| wanted.contains(w)))
+        .map(|d| d.id.clone())
+        .collect()
 }
 
 /// 检查全部服务的运行环境（60s TTL 缓存 + single-flight + 并行探测）。
@@ -2086,6 +2100,83 @@ pub async fn env_check_all(
     // force = 彻底新探：清掉子进程探测缓存（刚装完 JDK/nginx 的复检不允许
     // 被 60s 内的旧探测结果污染），再进入重建。非 force 只在缓存完全不存在时
     // 走到这里（有缓存直接返回），探测条目按自身 60s 短窗自然失效。
+    //
+    // 局部重探（targets 子集）：只重探指定目标（自动扩展 depends_on 命中它们
+    // 的目标），其余报告保持缓存值——状态更新单点刷新，不再全量重探数秒。
+    if q.force {
+        if let Some(subset) = q
+            .targets
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            // 无缓存则 fallthrough 全量重建（局部合并没有底稿）
+            let cached = state
+                .env_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(_, r)| r.clone());
+            if let Some(cached) = cached {
+                state.probes.clear();
+                let wanted: Vec<String> = subset
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let t0 = Instant::now();
+                let st = state.clone();
+                let reports = blocking(move || {
+                    let snap = ProcSnapshot::capture();
+                    let deps = dep_states(&st, &snap);
+                    let cache = &st.probes;
+                    // 依赖扩展：depends_on 命中 wanted 的目标一并重探——
+                    // 装完 mysql，依赖它的 dfy-backend 检查结论同样过期
+                    let recheck = partial_recheck_ids(&st.registry, &wanted);
+                    std::thread::scope(|s| {
+                        let deps = &deps;
+                        let handles: Vec<_> = st
+                            .registry
+                            .iter()
+                            .filter(|d| recheck.contains(&d.id))
+                            .map(|d| {
+                                s.spawn(move || {
+                                    environment::check_service_env_with(d, deps, Some(cache))
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("环境检查线程 panic"))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .await;
+                // 合并：重探结论替换同 id 旧值，其余服务保持缓存
+                let mut merged = cached;
+                for r in reports {
+                    match merged.iter_mut().find(|m| m.id == r.id) {
+                        Some(slot) => *slot = r,
+                        None => merged.push(r),
+                    }
+                }
+                crate::debug_log::entry(
+                    crate::debug_log::APP_SCOPE,
+                    "INFO",
+                    "env_check",
+                    "partial_rebuild",
+                    &format!(
+                        "force=1 targets={subset} 耗时={:?} 服务={}",
+                        t0.elapsed(),
+                        merged.len()
+                    ),
+                );
+                *state.env_cache.lock().unwrap() = Some((Instant::now(), merged.clone()));
+                crate::ops::env_report_store::save(&merged);
+                return Json(merged);
+            }
+        }
+    }
     if q.force {
         state.probes.clear();
     }
@@ -2286,5 +2377,58 @@ pub async fn save_app_settings(
             }))
         }
         Err(e) => Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+#[cfg(test)]
+mod partial_recheck_tests {
+    use super::partial_recheck_ids;
+    use crate::ops::registry::{ServiceDef, ServiceKind};
+
+    fn def(id: &str, deps: &[&str]) -> ServiceDef {
+        ServiceDef {
+            id: id.into(),
+            name: id.into(),
+            kind: ServiceKind::RustBin,
+            java_major: None,
+            install_dir: ".".into(),
+            build_cmd: None,
+            run_cmd: "true".into(),
+            ports: vec![],
+            process_names: vec![],
+            product_names: vec![],
+            health_url: None,
+            log_paths: vec![],
+            depends_on: deps.iter().map(|s| s.to_string()).collect(),
+            requires: vec![],
+            is_daemon: true,
+            third_party: false,
+            remote_only: false,
+            static_site: false,
+            description: String::new(),
+        }
+    }
+
+    /// 局部重探闭包：wanted 自身 + 依赖它的目标；无关目标与未知 id 不重探。
+    #[test]
+    fn partial_recheck_expands_dependents() {
+        let registry = vec![
+            def("mysql", &[]),
+            def("dfy-backend", &["mysql", "redis"]),
+            def("nginx", &[]),
+            def("dfy-ui", &["nginx"]),
+        ];
+        // 装完 mysql：mysql 自身 + 依赖它的 dfy-backend 一并重探；
+        // nginx / dfy-ui 不受影响，保持缓存
+        let ids = partial_recheck_ids(&registry, &["mysql".to_string()]);
+        assert!(ids.contains(&"mysql".to_string()));
+        assert!(ids.contains(&"dfy-backend".to_string()));
+        assert!(!ids.contains(&"nginx".to_string()));
+        assert!(!ids.contains(&"dfy-ui".to_string()));
+        // 未知 id：闭包为空（不重探任何东西，全走缓存）
+        assert!(partial_recheck_ids(&registry, &["nope".to_string()]).is_empty());
+        // 多目标取并集
+        let ids = partial_recheck_ids(&registry, &["mysql".to_string(), "nginx".to_string()]);
+        assert_eq!(ids.len(), 4);
     }
 }

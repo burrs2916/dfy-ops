@@ -240,34 +240,20 @@ impl ProcManager {
             self.suppressed.lock().unwrap().insert(id.to_string(), ());
             #[cfg(target_os = "windows")]
             {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let out = Command::new("taskkill")
-                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
-                let note = match &out {
-                    Ok(o) if o.status.success() => "taskkill 成功".to_string(),
-                    Ok(o) => format!(
-                        "taskkill 非零退出：{}",
-                        String::from_utf8_lossy(&o.stderr)
-                            .trim()
-                            .chars()
-                            .take(120)
-                            .collect::<String>()
-                    ),
-                    Err(e) => format!("taskkill 调用失败：{e}"),
-                };
+                let ok = crate::win_api::kill_tree(child.id());
                 crate::debug_log::entry(
                     PROC_SCOPE,
-                    if out.as_ref().map(|o| o.status.success()).unwrap_or(false) {
-                        "INFO"
-                    } else {
-                        "WARN"
-                    },
+                    if ok { "INFO" } else { "WARN" },
                     "stop",
-                    "taskkill",
-                    &format!("id={id} {note}"),
+                    "kill_tree",
+                    &format!(
+                        "id={id} {}",
+                        if ok {
+                            "进程树已终止"
+                        } else {
+                            "终止发起失败（进程可能已退出）"
+                        }
+                    ),
                 );
             }
             #[cfg(unix)]
@@ -375,38 +361,21 @@ pub fn kill_port_occupants(port: u16) -> Vec<u32> {
     let mut killed = Vec::new();
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if let Ok(out) = Command::new("netstat")
-            .args(["-ano", "-p", "tcp"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            let snap = parse_netstat_snapshot(&String::from_utf8_lossy(&out.stdout));
-            let pids: Vec<u32> = snap
-                .into_iter()
-                .filter(|(_, ports)| ports.contains(&port))
-                .map(|(pid, _)| pid)
-                .collect();
-            for pid in pids {
-                let r = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
-                let ok = r.as_ref().map(|o| o.status.success()).unwrap_or(false);
-                crate::debug_log::entry(
-                    PROC_SCOPE,
-                    if ok { "INFO" } else { "WARN" },
-                    "start_prepare",
-                    "kill_port_orphan",
-                    &format!(
-                        "port={port} pid={pid} 清理{}",
-                        if ok { "成功" } else { "失败" }
-                    ),
-                );
-                if ok {
-                    killed.push(pid);
-                }
+        // Rust TCP 表直查 LISTENING 占用者（原 netstat 文本解析 + taskkill）
+        for pid in crate::win_api::listening_port_pids(port) {
+            let ok = crate::win_api::kill_tree(pid);
+            crate::debug_log::entry(
+                PROC_SCOPE,
+                if ok { "INFO" } else { "WARN" },
+                "start_prepare",
+                "kill_port_orphan",
+                &format!(
+                    "port={port} pid={pid} 清理{}",
+                    if ok { "成功" } else { "失败" }
+                ),
+            );
+            if ok {
+                killed.push(pid);
             }
         }
     }
@@ -512,23 +481,13 @@ impl Default for ProcSnapshot {
 impl ProcSnapshot {
     #[cfg(target_os = "windows")]
     pub fn capture() -> Self {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // 一次全量 tasklist（无 /FI 过滤）+ 一次全量 netstat，替代逐服务的多次调用
-        let image_pids = Command::new("tasklist")
-            .args(["/FO", "CSV", "/NH"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stderr(Stdio::null())
-            .output()
-            .map(|o| parse_tasklist_csv(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default();
-        let pid_ports = Command::new("netstat")
-            .args(["-ano", "-p", "tcp"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stderr(Stdio::null())
-            .output()
-            .map(|o| parse_netstat_snapshot(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default();
+        // 一次全量进程快照 + 一次全量 LISTENING TCP 表（Rust API 直查，
+        // 原 tasklist/netstat 文本解析的输出格式随 Windows 版本漂移问题根除）
+        let image_pids = crate::win_api::all_image_pids()
+            .into_iter()
+            .map(|(name, pids)| (normalize_image(&name), pids))
+            .collect();
+        let pid_ports = crate::win_api::all_pid_ports();
         Self {
             image_pids,
             pid_ports,

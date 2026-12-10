@@ -10,15 +10,11 @@ use super::{EnvCache, RepairState};
 
 // ===== 卸载 / 维护（mysql/redis：停服务 → 注销服务 → 可选删目录；java：MSI 静默卸载） =====
 
-/// Windows 服务是否存在（sc query 退出码 0 = 存在；探测无需管理员权限）。
+/// Windows 服务是否存在（SCM API 直查；探测无需管理员权限）。
 pub fn service_exists(svc: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
-        crate::win_cmd::std_cmd("sc")
-            .args(["query", svc])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        crate::win_api::service_exists(svc)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -27,19 +23,11 @@ pub fn service_exists(svc: &str) -> bool {
     }
 }
 
-/// 服务是否处于 RUNNING（sc query 的 STATE 行；探测无需管理员权限）。
+/// 服务是否处于 RUNNING（SCM API 直查；探测无需管理员权限）。
 pub fn service_running(svc: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
-        crate::win_cmd::std_cmd("sc")
-            .args(["query", svc])
-            .output()
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .any(|l| l.trim_start().starts_with("STATE") && l.contains("RUNNING"))
-            })
-            .unwrap_or(false)
+        crate::win_api::service_running(svc)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -799,14 +787,12 @@ async fn run_greptimedb_uninstall(
     if proc_up {
         state.log("greptime 子进程运行中 → 先停止…");
         let kill = tokio::task::spawn_blocking(|| {
-            crate::win_cmd::std_cmd("taskkill")
-                .args(["/f", "/t", "/im", "greptime.exe"])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            let n = crate::win_api::kill_image("greptime.exe");
+            Ok::<String, std::convert::Infallible>(format!("已结束 {n} 个 greptime.exe 进程树"))
         })
         .await;
         match kill {
-            Ok(Ok(out)) => state.log(format!("停止指令已执行：{out}")),
+            Ok(Ok(out)) => state.log(out),
             Ok(Err(e)) => state.log(format!("停止指令执行失败：{e}（复核仍会确认进程镜像）")),
             Err(e) => {
                 finish(state, env_cache, false, format!("卸载任务异常：{e}")).await;
@@ -1247,16 +1233,8 @@ async fn run_nginx_uninstall(
         tokio::task::spawn_blocking(move || {
             let svc_e = service_exists(s);
             let svc_r = svc_e && service_running(s);
-            // 进程探测：tasklist /fi "imagename eq nginx.exe" 过滤掉表头
-            let proc = crate::win_cmd::std_cmd("tasklist")
-                .args(["/fi", "imagename eq nginx.exe", "/fo", "csv", "/nh"])
-                .output()
-                .map(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .any(|l| l.contains("nginx.exe"))
-                })
-                .unwrap_or(false);
+            // 进程探测：Rust 进程快照（原 tasklist 文本过滤）
+            let proc = crate::win_api::image_running("nginx.exe");
             (svc_e, svc_r, proc, std::path::Path::new(&id).is_dir())
         })
         .await
@@ -1347,15 +1325,7 @@ async fn run_nginx_uninstall(
                 }
                 ok
             };
-            let proc_g = crate::win_cmd::std_cmd("tasklist")
-                .args(["/fi", "imagename eq nginx.exe", "/fo", "csv", "/nh"])
-                .output()
-                .map(|o| {
-                    !String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .any(|l| l.contains("nginx.exe"))
-                })
-                .unwrap_or(true);
+            let proc_g = !crate::win_api::image_running("nginx.exe");
             let dir_g = !std::path::Path::new(&id).exists();
             (svc_g, proc_g, dir_g)
         })

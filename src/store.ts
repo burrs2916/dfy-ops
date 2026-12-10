@@ -32,6 +32,9 @@ interface OpsState {
   refreshAll: (opts?: { envForce?: boolean }) => Promise<void>;
   /** 仅刷新环境（不重探服务状态）；force 重探，返回是否成功（供页面给出错误反馈） */
   refreshEnvAll: () => Promise<boolean>;
+  /** 局部重探（状态更新场景：启停/安装/修复完成）——只重探 targets 及
+   *  依赖它们的目标（后端自动扩展），其余服务吃缓存。不全量刷新 */
+  refreshEnvFor: (targets: string[]) => Promise<boolean>;
   /** 单服务刷新：状态 + 该服务环境，局部替换，不触发全量探测 */
   refreshServices: (ids: string[]) => Promise<void>;
   /** 运维事件时间轴刷新信号：安装/卸载/启停等任务事件落库后递增，
@@ -132,6 +135,20 @@ export const useOpsStore = create<OpsState>((set, get) => ({
       return false;
     }
   },
+  refreshEnvFor: async (targets) => {
+    if (targets.length === 0) return false;
+    try {
+      // 局部重探：后端只重探 targets + 依赖它们的目标，其余吃缓存；
+      // 返回值是全量报告（含未动的服务），直接整体替换 envMap
+      const envList = await api.envCheckAll(true, targets);
+      const envMap: Record<string, ServiceEnvReport> = {};
+      envList.forEach((r) => (envMap[r.id] = r));
+      set({ envMap, lastUpdate: new Date() });
+      return true;
+    } catch {
+      return false;
+    }
+  },
   refreshServices: async (ids) => {
     // 单服务组合刷新：后端一次快照同时产出状态与环境（原先 status+env 两个
     // 请求各采一份快照，Windows 上 tasklist/netstat 要跑两轮）；并行执行，
@@ -167,8 +184,14 @@ export function ensureRepairWatch(): void {
       if (!job.running) {
         window.clearInterval(repairWatchTimer!);
         repairWatchTimer = null;
-        // 任务结束 = 状态更新（装了/卸了/部署了）→ 全量重检一次（envForce 真重探）
-        void useOpsStore.getState().refreshAll({ envForce: true });
+        // 任务结束 = 状态更新（装了/卸了/部署了）→ 局部刷新：只动任务目标
+        // 的服务状态与环境（后端自动扩展依赖它的目标），不全量重探
+        if (job.target) {
+          void useOpsStore.getState().refreshServices([job.target]);
+          void useOpsStore.getState().refreshEnvFor([job.target]);
+        } else {
+          void useOpsStore.getState().refreshAll({ envForce: true });
+        }
         // 安装痕迹同步重探（待安装/已安装/远程部署列表跟随任务结果，切页也生效）
         void useOpsStore.getState().probeInstalled(true);
         // 安装/卸载事件已落 ops_events.jsonl → 时间轴立即重取（每个事件都要看到）
