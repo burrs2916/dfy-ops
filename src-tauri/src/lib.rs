@@ -2,6 +2,7 @@ mod api;
 mod debug_log;
 mod ops;
 pub mod ops_events;
+mod win_cmd;
 
 #[cfg(test)]
 mod contract_sync;
@@ -124,7 +125,6 @@ fn resolve_debug_log_paths() -> debug_log::DebugLogPaths {
 /// 所有动作写入 debug.log，下次定位无需猜。
 #[cfg(target_os = "windows")]
 fn enforce_single_instance() {
-    use std::process::Command;
     use std::time::{Duration, Instant};
 
     let Ok(exe) = std::env::current_exe() else {
@@ -137,7 +137,7 @@ fn enforce_single_instance() {
 
     let list = || -> Vec<String> {
         let filter = format!("IMAGENAME eq {name}");
-        let out = Command::new("tasklist")
+        let out = crate::win_cmd::std_cmd("tasklist")
             .args(["/FI", filter.as_str(), "/FO", "CSV", "/NH"])
             .output();
         let Ok(out) = out else {
@@ -160,7 +160,7 @@ fn enforce_single_instance() {
         debug_log::write(&format!(
             "[single-instance] 检测到同名残留实例 pid={pid}（{name}），强制结束"
         ));
-        let _ = Command::new("taskkill")
+        let _ = crate::win_cmd::std_cmd("taskkill")
             .args(["/F", "/PID", pid.as_str()])
             .output();
     }

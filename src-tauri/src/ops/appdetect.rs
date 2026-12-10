@@ -183,7 +183,7 @@ pub fn is_app_running(process_names: &[String]) -> bool {
         for name in process_names {
             let base = name.trim().trim_matches('"');
             for cand in [base.to_string(), format!("{base}.exe")] {
-                let hit = std::process::Command::new("tasklist")
+                let hit = crate::win_cmd::std_cmd("tasklist")
                     .args(["/fi", &format!("imagename eq {cand}"), "/fo", "csv", "/nh"])
                     .output()
                     .map(|o| {

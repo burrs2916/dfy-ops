@@ -32,7 +32,7 @@ pub fn probe_home_version(home: &str) -> Option<(u32, u32, u32)> {
     } else {
         format!("{home}/bin/java")
     };
-    let out = std::process::Command::new(exe)
+    let out = crate::win_cmd::std_cmd(&exe)
         .arg("-version")
         .output()
         .ok()?;
@@ -450,7 +450,7 @@ pub fn installed_jdks() -> Vec<JavaInstall> {
 /// macOS（dev 机参考）：`/usr/libexec/java_home -V` 列出全部 JVM。
 #[cfg(target_os = "macos")]
 pub fn installed_jdks() -> Vec<JavaInstall> {
-    let Ok(out) = std::process::Command::new("/usr/libexec/java_home")
+    let Ok(out) = crate::win_cmd::std_cmd("/usr/libexec/java_home")
         .arg("-V")
         .output()
     else {

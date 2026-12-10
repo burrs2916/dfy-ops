@@ -48,7 +48,7 @@ fn find_tool(candidates: Vec<String>, label: &str) -> Result<String, String> {
             if p.contains('\\') || p.contains('/') {
                 std::path::Path::new(p).is_file()
             } else {
-                std::process::Command::new(p)
+                crate::win_cmd::std_cmd(p)
                     .arg("--version")
                     .output()
                     .map(|o| o.status.success())
@@ -141,7 +141,7 @@ fn backup_database(state: &AppState, cred: &MysqlCredential, db: &str) -> Result
     let file = backup_dir.join(format!("mysql_{db}_{ts}.sql"));
     let out_file = std::fs::File::create(&file).map_err(|e| format!("无法创建备份文件：{e}"))?;
     let port = cred.port.to_string();
-    let mut cmd = std::process::Command::new(&dump);
+    let mut cmd = crate::win_cmd::std_cmd(&dump);
     cmd.args([
         "-h",
         "127.0.0.1",
@@ -201,7 +201,7 @@ fn run_sql_with(
     database: Option<&str>,
 ) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
     let port = port.to_string();
-    let mut cmd = std::process::Command::new(client);
+    let mut cmd = crate::win_cmd::std_cmd(client);
     cmd.args([
         "-h",
         "127.0.0.1",
@@ -1417,7 +1417,7 @@ fn dump_exe(state: &AppState) -> Result<String, String> {
                 std::path::Path::new(p).is_file()
             } else {
                 // PATH 兜底：--version 能跑通即视为可用
-                std::process::Command::new(p)
+                crate::win_cmd::std_cmd(p)
                     .arg("--version")
                     .output()
                     .map(|o| o.status.success())
@@ -1486,7 +1486,7 @@ pub async fn backup_now(
             "mysql-biz-{}.sql",
             crate::ops::env_repair::timestamp_utc(secs)
         ));
-        let o = std::process::Command::new(&exe)
+        let o = crate::win_cmd::std_cmd(&exe)
             .args(dump_auth_args(&cred))
             .args([
                 "--single-transaction",
@@ -1592,7 +1592,7 @@ pub async fn restore(
             .map_err(|e| format!("无法连接实例（服务未启动？）：{e}"))?;
         let client = mysql_client(&st)?;
         let f = std::fs::File::open(&path).map_err(|e| format!("无法读取备份文件：{e}"))?;
-        let mut cmd = std::process::Command::new(&client);
+        let mut cmd = crate::win_cmd::std_cmd(&client);
         cmd.args([
             "-h",
             "127.0.0.1",

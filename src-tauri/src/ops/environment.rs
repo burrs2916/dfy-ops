@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -116,7 +116,7 @@ fn read_output(child: &mut std::process::Child) -> (String, String) {
 /// 四种失败（启动失败/超时/非零退出/无输出）各自入 debug.log，reason 即证据。
 fn probe(cmd: &str, args: &[&str]) -> Option<String> {
     const TIMEOUT: Duration = Duration::from_millis(3000);
-    let mut child = match Command::new(cmd)
+    let mut child = match crate::win_cmd::std_cmd(cmd)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

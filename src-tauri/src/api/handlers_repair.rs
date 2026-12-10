@@ -419,7 +419,7 @@ pub fn launch_app_detached(exe: &std::path::Path) -> Result<(), String> {
 pub fn image_running(img: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("tasklist")
+        crate::win_cmd::std_cmd("tasklist")
             .args(["/fi", &format!("imagename eq {img}"), "/fo", "csv", "/nh"])
             .output()
             // GBK 解码：中文映像名（productName 型进程）不乱码、不失配
@@ -442,7 +442,7 @@ pub fn image_running(img: &str) -> bool {
 /// 仅 Windows；非 Windows 恒 None。
 #[cfg(target_os = "windows")]
 pub(crate) fn port_holder(port: u16) -> Option<(u32, String)> {
-    let out = std::process::Command::new("netstat")
+    let out = crate::win_cmd::std_cmd("netstat")
         .args(["-ano", "-p", "tcp"])
         .output()
         .ok()?;
@@ -463,7 +463,7 @@ pub(crate) fn port_holder(port: u16) -> Option<(u32, String)> {
         }
     }
     let pid = pid?;
-    let name = std::process::Command::new("tasklist")
+    let name = crate::win_cmd::std_cmd("tasklist")
         .args(["/fi", &format!("pid eq {pid}"), "/fo", "csv", "/nh"])
         .output()
         .ok()
@@ -2128,7 +2128,7 @@ pub async fn mysql_import(
             let sql = format!(
                 "CREATE DATABASE IF NOT EXISTS `{db}` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
             );
-            let mut cmd = std::process::Command::new(&client);
+            let mut cmd = crate::win_cmd::std_cmd(&client);
             base_args(&mut cmd);
             cmd.args(["-e", &sql]);
             let out = cmd
@@ -2158,7 +2158,7 @@ pub async fn mysql_import(
                     .collect();
                 if !names.is_empty() {
                     let sql = format!("DROP TABLE IF EXISTS {}", names.join(", "));
-                    let mut cmd = std::process::Command::new(&client);
+                    let mut cmd = crate::win_cmd::std_cmd(&client);
                     base_args(&mut cmd);
                     cmd.args(["-e", &sql]);
                     let out = cmd
@@ -2182,7 +2182,7 @@ pub async fn mysql_import(
                 let sql = format!(
                     "DROP DATABASE IF EXISTS `{db}`; CREATE DATABASE `{db}` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
                 );
-                let mut cmd = std::process::Command::new(&client);
+                let mut cmd = crate::win_cmd::std_cmd(&client);
                 base_args(&mut cmd);
                 cmd.args(["-e", &sql]);
                 let out = cmd
@@ -2198,7 +2198,7 @@ pub async fn mysql_import(
             _ => {}
         }
         set_phase("importing");
-        let mut cmd = std::process::Command::new(&client);
+        let mut cmd = crate::win_cmd::std_cmd(&client);
         base_args(&mut cmd);
         if !target_db.is_empty() {
             // -D 等价导入前 USE；argv 直传，无 shell 拼接风险
@@ -2353,7 +2353,7 @@ pub async fn mysql_import_verify(
             "SELECT table_name, table_rows FROM information_schema.tables \
              WHERE table_schema='{db}' AND table_type='BASE TABLE' ORDER BY table_name"
         );
-        let mut cmd = std::process::Command::new(&client);
+        let mut cmd = crate::win_cmd::std_cmd(&client);
         cmd.args([
             "-h", "127.0.0.1",
             "-P", &cred.port.to_string(),
@@ -2470,7 +2470,7 @@ pub async fn mysql_import_conflicts(
             "SELECT IF(EXISTS(SELECT 1 FROM information_schema.schemata WHERE schema_name='{db}'),'Y','N'); \
              SELECT table_name FROM information_schema.tables WHERE table_schema='{db}' AND table_type='BASE TABLE'"
         );
-        let mut cmd = std::process::Command::new(&client);
+        let mut cmd = crate::win_cmd::std_cmd(&client);
         cmd.args([
             "-h", "127.0.0.1",
             "-P", &cred.port.to_string(),
@@ -3217,7 +3217,7 @@ pub async fn repair_exec(
         // 安装类命令可能持续数分钟（MySQL MSI / winget 下载），10 分钟硬超时兜底
         let run = tokio::time::timeout(
             std::time::Duration::from_secs(600),
-            tokio::process::Command::new("powershell")
+            crate::win_cmd::tokio_cmd("powershell")
                 .args(["-NoProfile", "-Command", &ps])
                 .kill_on_drop(true)
                 .output(),

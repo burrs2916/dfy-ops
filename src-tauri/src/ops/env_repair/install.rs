@@ -192,7 +192,7 @@ async fn run_resource_install(
                 "Start-Process -FilePath '{program}' -ArgumentList '{args_part}' -Verb RunAs -Wait"
             )
         };
-        std::process::Command::new("powershell")
+        crate::win_cmd::std_cmd("powershell")
             .args(["-NoProfile", "-Command", &ps])
             .output()
     })
@@ -500,7 +500,7 @@ fn validate_and_reload(
         return Ok(());
     }
     let prefix = format!("{nginx_dir}/");
-    let test = std::process::Command::new(&exe)
+    let test = crate::win_cmd::std_cmd(&exe)
         .args(["-t", "-p", &prefix, "-c", conf_path])
         .current_dir(nginx_dir)
         .output();
@@ -520,7 +520,7 @@ fn validate_and_reload(
         return Err(format!("nginx -t 校验失败，已回滚原配置：{detail}"));
     }
     if crate::api::handlers_repair::image_running("nginx.exe") {
-        let reload = std::process::Command::new(&exe)
+        let reload = crate::win_cmd::std_cmd(&exe)
             .args(["-s", "reload", "-p", &prefix, "-c", conf_path])
             .current_dir(nginx_dir)
             .output();
@@ -1596,7 +1596,7 @@ pub fn runas_wait(exe: &str, args: &str) -> Result<(), String> {
                 ps_quote(args)
             )
         };
-        let out = std::process::Command::new("powershell")
+        let out = crate::win_cmd::std_cmd("powershell")
             .args(["-NoProfile", "-Command", &body])
             .output()
             .map_err(|e| format!("无法启动 PowerShell：{e}"))?;
@@ -1892,7 +1892,7 @@ fn configure_zip_target(target: &str, home: &str) -> Result<String, String> {
                 return Ok("检测到已有数据目录，跳过初始化（复用现有数据）".into());
             }
             let mysqld = format!("{home}\\bin\\mysqld.exe");
-            let out = std::process::Command::new(&mysqld)
+            let out = crate::win_cmd::std_cmd(&mysqld)
                 // --defaults-file 必须是首个选项（mysqld 的解析要求）
                 .args([
                     format!("--defaults-file={ini}").as_str(),

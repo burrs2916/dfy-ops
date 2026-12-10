@@ -14,7 +14,7 @@ use super::{EnvCache, RepairState};
 pub fn service_exists(svc: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("sc")
+        crate::win_cmd::std_cmd("sc")
             .args(["query", svc])
             .output()
             .map(|o| o.status.success())
@@ -31,7 +31,7 @@ pub fn service_exists(svc: &str) -> bool {
 pub fn service_running(svc: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("sc")
+        crate::win_cmd::std_cmd("sc")
             .args(["query", svc])
             .output()
             .map(|o| {
@@ -331,7 +331,7 @@ async fn run_nsis_app_uninstall(
         a = args.replace('\'', "''"),
     );
     let out = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("powershell")
+        crate::win_cmd::std_cmd("powershell")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -799,7 +799,7 @@ async fn run_greptimedb_uninstall(
     if proc_up {
         state.log("greptime 子进程运行中 → 先停止…");
         let kill = tokio::task::spawn_blocking(|| {
-            std::process::Command::new("taskkill")
+            crate::win_cmd::std_cmd("taskkill")
                 .args(["/f", "/t", "/im", "greptime.exe"])
                 .output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -1248,7 +1248,7 @@ async fn run_nginx_uninstall(
             let svc_e = service_exists(s);
             let svc_r = svc_e && service_running(s);
             // 进程探测：tasklist /fi "imagename eq nginx.exe" 过滤掉表头
-            let proc = std::process::Command::new("tasklist")
+            let proc = crate::win_cmd::std_cmd("tasklist")
                 .args(["/fi", "imagename eq nginx.exe", "/fo", "csv", "/nh"])
                 .output()
                 .map(|o| {
@@ -1347,7 +1347,7 @@ async fn run_nginx_uninstall(
                 }
                 ok
             };
-            let proc_g = std::process::Command::new("tasklist")
+            let proc_g = crate::win_cmd::std_cmd("tasklist")
                 .args(["/fi", "imagename eq nginx.exe", "/fo", "csv", "/nh"])
                 .output()
                 .map(|o| {
@@ -1491,7 +1491,7 @@ fn backup_mysql_before_delete(
                 std::path::Path::new(p).is_file()
             } else {
                 // PATH 兜底：能用 --version 跑通即视为可用
-                std::process::Command::new(p)
+                crate::win_cmd::std_cmd(p)
                     .arg("--version")
                     .output()
                     .map(|o| o.status.success())
@@ -1509,7 +1509,7 @@ fn backup_mysql_before_delete(
             if c.contains('\\') {
                 std::path::Path::new(&c).is_file()
             } else {
-                std::process::Command::new(&c)
+                crate::win_cmd::std_cmd(&c)
                     .arg("--version")
                     .output()
                     .map(|o| o.status.success())
@@ -1542,7 +1542,7 @@ fn backup_mysql_before_delete(
 
     // 3. 枚举非系统数据库（SHOW DATABASES 减系统库）
     let cred = crate::ops::mysql_credential::load(std::path::Path::new(config_dir));
-    let enum_out = std::process::Command::new(&dump_client)
+    let enum_out = crate::win_cmd::std_cmd(&dump_client)
         .args(mysql_auth_args(cred.port, &cred.user, &cred.password))
         .args(["-B", "-e", "SHOW DATABASES"])
         .output()
@@ -1576,7 +1576,7 @@ fn backup_mysql_before_delete(
         timestamp_utc(now.as_secs()),
         now.subsec_millis()
     ));
-    let out = std::process::Command::new(&dump_exe)
+    let out = crate::win_cmd::std_cmd(&dump_exe)
         .args(mysql_auth_args(cred.port, &cred.user, &cred.password))
         .args([
             "--single-transaction",
