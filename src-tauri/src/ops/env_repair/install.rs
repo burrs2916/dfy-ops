@@ -1573,13 +1573,7 @@ async fn run_jar_install(
     }
 }
 
-/// PowerShell 单引号字面量转义（路径含空格/引号时保结构）。
-#[cfg(target_os = "windows")]
-fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
-/// 控制台字节按 UTF-8 优先、GBK 兜底解码（net/cmd/PowerShell 在中文 Windows
+/// 控制台字节按 UTF-8 优先、GBK 兜底解码（net/cmd 在中文 Windows
 /// 输出 OEM 代码页，直接 from_utf8_lossy 会乱码看不出错误原因）。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn decode_console(bytes: &[u8]) -> String {
@@ -1591,43 +1585,49 @@ fn decode_console(bytes: &[u8]) -> String {
 
 /// UAC 提权执行单条命令（程序 + 参数串），等待完成；返回 Err = 非零退出/取消。
 /// 非 Windows 恒 Err（dev 机上服务启停接口会如实报错）。
+///
+/// v0.3.21 起纯 Rust 提权（ShellExecuteExW runas），不经 PowerShell：
+/// ① UAC 取消/执行失败可精确区分（Win32 1223 vs 命令退出码）；
+/// ② 输出由脚本内重定向到日志文件再读回——Start-Process 不继承管道、
+///    输出全被吞掉（只见退出码不见原因）的问题根除；
+/// ③ 脚本窗口 SW_HIDE，无黑窗。
 pub fn runas_wait(exe: &str, args: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let body = if args.is_empty() {
-            format!(
-                "$p = Start-Process -FilePath {} -Verb RunAs -Wait -PassThru; if ($p) {{ exit $p.ExitCode }} else {{ exit 1 }}",
-                ps_quote(exe)
-            )
-        } else {
-            format!(
-                "$p = Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait -PassThru; if ($p) {{ exit $p.ExitCode }} else {{ exit 1 }}",
-                ps_quote(exe),
-                ps_quote(args)
-            )
-        };
-        let out = crate::win_cmd::std_cmd("powershell")
-            .args(["-NoProfile", "-Command", &body])
-            .output()
-            .map_err(|e| format!("无法启动 PowerShell：{e}"))?;
-        if out.status.success() {
+        use std::io::Read;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let script_path = std::env::temp_dir().join(format!("dfy-ops-runas-{ts}.cmd"));
+        let log_path = std::env::temp_dir().join(format!("dfy-ops-runas-{ts}.log"));
+        // 括号包整条命令：uninstall 链路的 `A & B` 复合命令输出也整体重定向；
+        // 脚本按 GBK 写入（cmd 用 OEM 代码页读脚本，中文用户名路径不乱码）
+        let body = format!(
+            "@echo off\r\n({exe} {args}) > \"{}\" 2>&1\r\nexit /b %ERRORLEVEL%\r\n",
+            log_path.display()
+        );
+        std::fs::write(&script_path, encoding_rs::GBK.encode(&body).0)
+            .map_err(|e| format!("写入提权脚本失败：{e}"))?;
+        let code = crate::win_api::runas_script(&script_path);
+        // 无论成败都读回输出并清临时文件（输出是失败时唯一的真实原因）
+        let mut out = String::new();
+        if let Ok(mut f) = std::fs::File::open(&log_path) {
+            let mut buf = Vec::new();
+            if f.read_to_end(&mut buf).is_ok() {
+                out = decode_console(&buf);
+            }
+        }
+        let _ = std::fs::remove_file(&script_path);
+        let _ = std::fs::remove_file(&log_path);
+        let code = code?;
+        if code == 0 {
             Ok(())
         } else {
-            // net/cmd 的错误输出走 stdout（如「系统错误 1067：服务因意外失败」），
-            // PowerShell 提权错误走 stderr——两者都必须展示，只看 stderr 会把
-            // 「命令自身失败」误报成「UAC 取消」，真实原因被吞掉无法排查
-            let detail = [decode_console(&out.stdout), decode_console(&out.stderr)]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" / ");
-            Err(if detail.is_empty() {
-                format!(
-                    "命令执行失败（退出码 {:?}，无任何输出；若弹出过 UAC 窗口可能被取消）",
-                    out.status.code()
-                )
+            Err(if out.is_empty() {
+                format!("命令执行失败（退出码 {code}，无输出）")
             } else {
-                format!("命令执行失败（退出码 {:?}）：{detail}", out.status.code())
+                format!("命令执行失败（退出码 {code}）：{out}")
             })
         }
     }

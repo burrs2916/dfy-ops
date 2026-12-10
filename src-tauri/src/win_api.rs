@@ -69,6 +69,15 @@ pub fn service_running(name: &str) -> bool {
     imp::service_running(name)
 }
 
+// UAC 提权执行 .cmd 脚本（纯 Rust：ShellExecuteExW + runas verb，不经
+// PowerShell）——等待完成返回进程退出码。
+// ① UAC 被取消/拒绝：Err，且能精确区分（Win32 错误码 1223 ERROR_CANCELLED）；
+// ② 提权执行：命令输出由脚本内重定向到日志文件（Start-Process 不继承管道、
+//    输出全被吞掉的问题根除），脚本窗口 SW_HIDE 不闪黑窗。
+pub fn runas_script(script_path: &std::path::Path) -> Result<i32, String> {
+    imp::runas_script(script_path)
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use windows_sys::Win32::Foundation::{
@@ -277,6 +286,46 @@ mod imp {
             ok != 0 && ssp.dwCurrentState == SERVICE_RUNNING
         }
     }
+
+    /// ShellExecuteExW runas 提权执行脚本；UAC 取消时报 ERROR_CANCELLED(1223)。
+    pub fn runas_script(script_path: &std::path::Path) -> Result<i32, String> {
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, WaitForSingleObject, INFINITE,
+        };
+        use windows_sys::Win32::UI::Shell::{
+            ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        };
+        // 临时 wide 缓冲必须先绑定：指针要活到 ShellExecuteExW 返回之后
+        let verb = wide("runas");
+        let file = wide("cmd.exe");
+        let params = wide(&format!("/c \"{}\"", script_path.display()));
+        unsafe {
+            let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+            info.fMask = SEE_MASK_NOCLOSEPROCESS;
+            info.lpVerb = verb.as_ptr();
+            info.lpFile = file.as_ptr();
+            info.lpParameters = params.as_ptr();
+            info.nShow = 0; // SW_HIDE：脚本的 cmd 窗口不弹（UAC 确认框是系统 UI，照常显示）
+            if ShellExecuteExW(&mut info) == 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(if err.raw_os_error() == Some(1223) {
+                    "UAC 提权被取消或拒绝（用户点了「否」）".to_string()
+                } else {
+                    format!("提权启动失败：{err}")
+                });
+            }
+            let h = info.hProcess;
+            if h == 0 {
+                return Err("提权成功但未获取到进程句柄".into());
+            }
+            WaitForSingleObject(h, INFINITE);
+            let mut code: u32 = 0;
+            GetExitCodeProcess(h, &mut code);
+            CloseHandle(h);
+            Ok(code as i32)
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -306,5 +355,8 @@ mod imp {
     }
     pub fn service_running(_name: &str) -> bool {
         false
+    }
+    pub fn runas_script(_script_path: &std::path::Path) -> Result<i32, String> {
+        Err("提权执行仅支持 Windows 目标机".into())
     }
 }
