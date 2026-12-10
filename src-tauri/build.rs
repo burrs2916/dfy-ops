@@ -42,8 +42,14 @@ fn main() {
     // 图标变化时触发重编译，让 tauri dev 自动重启应用（运行时 Dock 图标读的是这个目录）
     println!("cargo:rerun-if-changed=icons");
     #[cfg(windows)]
-    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(APP_MANIFEST.into()))
-        .expect("failed to build tauri app with custom manifest");
+    {
+        // 正确通道：WindowsAttributes::app_manifest（嵌 exe 的
+        // requestedExecutionLevel）。注意 Attributes::app_manifest 是 ACL
+        // 权限清单，与提权无关（CI 实测踩坑）。
+        let windows = tauri_build::WindowsAttributes::new().app_manifest(APP_MANIFEST);
+        tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(windows))
+            .expect("failed to build tauri app with custom manifest");
+    }
     #[cfg(not(windows))]
     tauri_build::build()
 }
