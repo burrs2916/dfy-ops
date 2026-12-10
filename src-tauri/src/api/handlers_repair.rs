@@ -801,6 +801,74 @@ fn force_stop_nginx() {}
 /// - nginx：**不注册 Windows 服务**，由平台进程管理器托管——直接复用
 ///   orchestrator::start_with_deps / procs.stop（与服务运维面板同一套逻辑），
 ///   修复中心卡片上的启停按钮点了就能用，而不是甩一句「去别的面板」。
+// MySQL 启动失败时抓 error log 尾部：非正常关机（OS 宕机/断电）后的真实
+// 原因（InnoDB 崩溃恢复失败、1067 的具体报错）都在 data/*.err 里，
+// 不带出来用户永远只能看到「启动失败」四个字。
+#[cfg(target_os = "windows")]
+fn mysql_error_log_tail(state: &AppState) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let data = std::path::Path::new(&registry_install_dir(state, "mysql")).join("data");
+    // data 目录下最新的 *.err（MySQL 8 以主机名命名，按修改时间取最新）
+    let mut errs: Vec<std::path::PathBuf> = std::fs::read_dir(&data)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .map(|x| x.eq_ignore_ascii_case("err"))
+                .unwrap_or(false)
+        })
+        .collect();
+    errs.sort_by_key(|p| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    });
+    let Some(path) = errs.pop() else {
+        return String::new();
+    };
+    // 从尾部读 8KB（error log 可很大），跳过被截断的首行，取最后 12 行
+    let Ok(mut f) = std::fs::File::open(&path) else {
+        return String::new();
+    };
+    let len = f.seek(SeekFrom::End(0)).unwrap_or(0);
+    let take = len.min(8192);
+    if take == 0 {
+        return String::new();
+    }
+    let _ = f.seek(SeekFrom::End(-(take as i64)));
+    let mut buf = vec![0u8; take as usize];
+    let n = f.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+    let text = String::from_utf8_lossy(&buf);
+    let body = text.split_once('\n').map(|(_, rest)| rest).unwrap_or(&text);
+    let tail: Vec<&str> = body.lines().rev().take(12).collect();
+    let mut out: Vec<&str> = tail.into_iter().rev().collect();
+    if body.lines().count() > 12 {
+        out.insert(0, "……（更早日志已省略）");
+    }
+    out.join("\n")
+}
+
+/// MySQL 启动失败时把 error log 尾部附到错误详情（其余服务原样返回）。
+fn service_error_detail(state: &AppState, target: &str, action: &str, err: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        if target == "mysql" && action == "start" {
+            let tail = mysql_error_log_tail(state);
+            if !tail.is_empty() {
+                return format!("{err}\n—— MySQL 错误日志（data/*.err 尾部）——\n{tail}");
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (state, target, action);
+    }
+    err.to_string()
+}
+
 pub async fn service_action(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ServiceActionReq>,
@@ -1870,13 +1938,16 @@ pub async fn service_action(
             }
         }
         Err(e) => {
+            // 启动失败带出真实原因：net 命令输出（runas_wait 已含）+ MySQL 时
+            // 附 error log 尾部（非正常关机的崩溃恢复错误都在那）
+            let detail = service_error_detail(&state, &req.target, &req.action, &e);
             crate::debug_log::entry(
                 crate::ops::process::PROC_SCOPE,
                 "ERROR",
                 "service_action",
                 "service_error",
                 &format!(
-                    "target={} net {verb} 调用失败：{e}，耗时={:?}",
+                    "target={} net {verb} 调用失败：{detail}，耗时={:?}",
                     req.target,
                     t0.elapsed()
                 ),
@@ -1886,9 +1957,9 @@ pub async fn service_action(
                 &req.target,
                 &req.action,
                 false,
-                &format!("{label}失败：{e}"),
+                &format!("{label}失败：{detail}"),
             );
-            Json(serde_json::json!({ "ok": false, "error": format!("{label}失败：{e}") }))
+            Json(serde_json::json!({ "ok": false, "error": format!("{label}失败：{detail}") }))
         }
     }
 }

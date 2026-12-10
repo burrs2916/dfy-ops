@@ -1579,6 +1579,16 @@ fn ps_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// 控制台字节按 UTF-8 优先、GBK 兜底解码（net/cmd/PowerShell 在中文 Windows
+/// 输出 OEM 代码页，直接 from_utf8_lossy 会乱码看不出错误原因）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn decode_console(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => encoding_rs::GBK.decode(bytes).0.trim().to_string(),
+    }
+}
+
 /// UAC 提权执行单条命令（程序 + 参数串），等待完成；返回 Err = 非零退出/取消。
 /// 非 Windows 恒 Err（dev 机上服务启停接口会如实报错）。
 pub fn runas_wait(exe: &str, args: &str) -> Result<(), String> {
@@ -1603,14 +1613,21 @@ pub fn runas_wait(exe: &str, args: &str) -> Result<(), String> {
         if out.status.success() {
             Ok(())
         } else {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            Err(if err.is_empty() {
+            // net/cmd 的错误输出走 stdout（如「系统错误 1067：服务因意外失败」），
+            // PowerShell 提权错误走 stderr——两者都必须展示，只看 stderr 会把
+            // 「命令自身失败」误报成「UAC 取消」，真实原因被吞掉无法排查
+            let detail = [decode_console(&out.stdout), decode_console(&out.stderr)]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            Err(if detail.is_empty() {
                 format!(
-                    "命令执行失败（退出码 {:?}，可能用户在 UAC 中点了取消）",
+                    "命令执行失败（退出码 {:?}，无任何输出；若弹出过 UAC 窗口可能被取消）",
                     out.status.code()
                 )
             } else {
-                err
+                format!("命令执行失败（退出码 {:?}）：{detail}", out.status.code())
             })
         }
     }
