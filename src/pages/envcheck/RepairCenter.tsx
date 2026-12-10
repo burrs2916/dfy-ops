@@ -730,15 +730,34 @@ export default function RepairCenter({
     <Stack spacing={2}>
       {/* ===== 安装维护：软件清单 + 三个并列子 Tab（待安装/已安装/远程部署） ===== */}
       <Box>
-          <Box sx={{ mb: -0.5 }}>
-            <Typography variant="h6" sx={{ fontWeight: 700, letterSpacing: 0.2 }}>
-              环境修复
-            </Typography>
-            <Typography variant="body2" color="text.secondary">
-              识别资源目录中的离线安装包，一键安装 / 卸载 MySQL、JDK 等环境依赖；
-              安装后的配置文件统一在「配置中心」查看与编辑
-            </Typography>
-          </Box>
+          {/* 区块头：图标章 + 标题（与配置面板卡片同构的图标方块语言） */}
+          <Stack direction="row" spacing={1.5} alignItems="flex-start" sx={{ mb: 1.25 }}>
+            <Box
+              sx={{
+                width: 34,
+                height: 34,
+                borderRadius: 1.25,
+                display: "grid",
+                placeItems: "center",
+                bgcolor: "primary.main",
+                color: "#fff",
+                flexShrink: 0,
+                mt: 0.25,
+                boxShadow: `0 4px 10px rgba(30, 63, 102, 0.28)`,
+              }}
+            >
+              <Bolt fontSize="small" />
+            </Box>
+            <Box sx={{ minWidth: 0 }}>
+              <Typography variant="h6" sx={{ fontWeight: 700, letterSpacing: 0.2, lineHeight: 1.3 }}>
+                环境修复
+              </Typography>
+              <Typography variant="body2" color="text.secondary">
+                识别资源目录中的离线安装包，一键安装 / 卸载 MySQL、JDK 等环境依赖；
+                安装后的配置文件统一在「配置中心」查看与编辑
+              </Typography>
+            </Box>
+          </Stack>
 
           {(() => {
             // 纯远程软件（FIXED_REMOTE：redis/vernemq/minio）不进待安装/已安装——
@@ -783,15 +802,18 @@ export default function RepairCenter({
 
             return (
               <>
-                <Tabs
-                  value={instTab}
-                  onChange={(_, v: "toInstall" | "installed" | "remote") => setInstTab(v)}
-                  sx={{ "& .MuiTab-root": { textTransform: "none", minHeight: 44 } }}
-                >
-                  <Tab value="toInstall" label={<TabLabel text="待安装" count={toInstall.length} />} />
-                  <Tab value="installed" label={<TabLabel text="已安装" count={installedList.length} />} />
-                  <Tab value="remote" label={<TabLabel text="远程部署" count={remoteList.length} />} />
-                </Tabs>
+                {/* 子页签导航层：白底 Paper 托底（与一级页签同语言） */}
+                <Paper variant="outlined" sx={{ overflow: "hidden", mb: 1.25 }}>
+                  <Tabs
+                    value={instTab}
+                    onChange={(_, v: "toInstall" | "installed" | "remote") => setInstTab(v)}
+                    sx={{ "& .MuiTab-root": { textTransform: "none", minHeight: 44 } }}
+                  >
+                    <Tab value="toInstall" label={<TabLabel text="待安装" count={toInstall.length} />} />
+                    <Tab value="installed" label={<TabLabel text="已安装" count={installedList.length} />} />
+                    <Tab value="remote" label={<TabLabel text="远程部署" count={remoteList.length} />} />
+                  </Tabs>
+                </Paper>
 
                 {instTab === "toInstall" && (
                   <Stack spacing={1.25}>

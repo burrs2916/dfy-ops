@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
+  Avatar,
   Badge,
   Box,
   Button,
+  Chip,
   CircularProgress,
   Collapse,
   Divider,
   FormControlLabel,
+  LinearProgress,
   Paper,
   Stack,
   Switch,
@@ -21,7 +24,17 @@ import {
   Tabs,
   Typography,
 } from "@mui/material";
-import { ContentCopy, Pause, PlayArrow, Refresh } from "@mui/icons-material";
+import { alpha } from "@mui/material/styles";
+import {
+  CheckCircle,
+  ContentCopy,
+  ErrorOutline,
+  HealthAndSafety,
+  Pause,
+  PlayArrow,
+  Refresh,
+  TableChart,
+} from "@mui/icons-material";
 import { useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import { LOG_BG, ColoredLogLine } from "../components/LogTerminal";
@@ -91,12 +104,35 @@ function RepairLogView({ job }: { job: EnvRepairJob }) {
     }
   };
   return (
-    <Paper variant="outlined" sx={{ px: 1.5, py: 1 }}>
-      <Stack direction="row" alignItems="center" spacing={1}>
-        <Typography variant="caption" color="text.secondary" sx={{ flex: 1 }}>
+    <Paper
+      variant="outlined"
+      sx={{
+        overflow: "hidden",
+        // 状态左轨：失败红 / 成功品牌蓝，一眼区分这次任务的结果
+        borderLeft: "4px solid",
+        borderLeftColor: job.ok === false ? "error.main" : "primary.main",
+      }}
+    >
+      <Stack direction="row" alignItems="center" spacing={1} sx={{ px: 1.75, py: 1 }}>
+        {job.ok === false ? (
+          <ErrorOutline color="error" fontSize="small" />
+        ) : (
+          <CheckCircle color="primary" fontSize="small" />
+        )}
+        <Typography variant="subtitle2" sx={{ fontSize: "0.8rem" }}>
           {label ? `${label} ` : ""}
-          {opLabel}日志 · {job.logs.length} 条
+          {opLabel}日志
         </Typography>
+        <Chip
+          size="small"
+          color={job.ok === false ? "error" : "primary"}
+          variant="outlined"
+          label={job.ok === false ? "未成功" : "已完成"}
+        />
+        <Typography variant="caption" color="text.secondary">
+          {job.logs.length} 条
+        </Typography>
+        <Box sx={{ flexGrow: 1 }} />
         <Button
           size="small"
           startIcon={<ContentCopy />}
@@ -312,46 +348,71 @@ export default function EnvCheck() {
 
   return (
     <Stack spacing={2}>
-      {/* 头部 */}
-      <Stack
-        direction="row"
-        justifyContent="space-between"
-        alignItems="flex-start"
-        flexWrap="wrap"
-        useFlexGap
-        spacing={1.5}
+      {/* 头部：品牌浅渐变「浮起头卡」——图标章（MUI Avatar rounded + 品牌底）
+          + 标题 + 操作按钮 + 状态 meta 行，与下方贴面内容拉开第一层视觉 */}
+      <Paper
+        elevation={1}
+        sx={{
+          p: { xs: 2, sm: 2.5 },
+          background: `linear-gradient(120deg, ${alpha("#1e3f66", 0.07)} 0%, ${alpha("#1e3f66", 0.015)} 46%, ${alpha("#1e3f66", 0.05)} 100%)`,
+        }}
       >
-        <Box sx={{ minWidth: 0 }}>
-          <Typography variant="h5" sx={{ fontWeight: 700 }}>
-            修复中心
-          </Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mt: 0.25, maxWidth: { sm: 560, lg: 720 } }}>
-            仅检测运行时依赖（不含构建工具）· 部署产物已预置，此处验证各服务"能否跑起来"
-          </Typography>
-        </Box>
-        <Stack direction="row" spacing={1} alignItems="center" sx={{ flexShrink: 0 }}>
-          <Button
-            variant="outlined"
-            color={pollingActive ? "success" : "inherit"}
-            startIcon={live ? <Pause /> : <PlayArrow />}
-            onClick={() => setLive((v) => !v)}
-          >
-            {pollingActive ? "实时中" : "已暂停"}
-          </Button>
-          <Button
-            variant="contained"
-            startIcon={refreshing ? <CircularProgress size={16} color="inherit" /> : <Refresh />}
-            onClick={manualRefresh}
-            disabled={refreshing || loading}
-          >
-            重新检查
-          </Button>
+        <Stack
+          direction="row"
+          justifyContent="space-between"
+          alignItems="flex-start"
+          flexWrap="wrap"
+          useFlexGap
+          spacing={1.5}
+        >
+          <Stack direction="row" spacing={1.75} alignItems="flex-start" sx={{ minWidth: 0 }}>
+            <Avatar
+              variant="rounded"
+              sx={{
+                bgcolor: "primary.main",
+                color: "#fff",
+                width: 46,
+                height: 46,
+                borderRadius: 2,
+                boxShadow: `0 4px 12px ${alpha("#1e3f66", 0.3)}`,
+                flexShrink: 0,
+              }}
+            >
+              <HealthAndSafety />
+            </Avatar>
+            <Box sx={{ minWidth: 0 }}>
+              <Typography variant="h5" sx={{ fontWeight: 700, lineHeight: 1.25 }}>
+                修复中心
+              </Typography>
+              <Typography variant="body2" color="text.secondary" sx={{ mt: 0.25, maxWidth: { sm: 560, lg: 720 } }}>
+                仅检测运行时依赖（不含构建工具）· 部署产物已预置，此处验证各服务"能否跑起来"
+              </Typography>
+            </Box>
+          </Stack>
+          <Stack direction="row" spacing={1} alignItems="center" sx={{ flexShrink: 0 }}>
+            <Button
+              variant="outlined"
+              color={pollingActive ? "success" : "inherit"}
+              startIcon={live ? <Pause /> : <PlayArrow />}
+              onClick={() => setLive((v) => !v)}
+            >
+              {pollingActive ? "实时中" : "已暂停"}
+            </Button>
+            <Button
+              variant="contained"
+              startIcon={refreshing ? <CircularProgress size={16} color="inherit" /> : <Refresh />}
+              onClick={manualRefresh}
+              disabled={refreshing || loading}
+            >
+              重新检查
+            </Button>
+          </Stack>
         </Stack>
-      </Stack>
-      <Typography variant="caption" color="text.secondary">
-        实时刷新{pollingActive ? "中" : "已暂停"} · 上次更新{" "}
-        {lastUpdate ? lastUpdate.toLocaleTimeString("zh-CN") : "—"}
-      </Typography>
+        <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1.25 }}>
+          实时刷新{pollingActive ? "中" : "已暂停"} · 上次更新{" "}
+          {lastUpdate ? lastUpdate.toLocaleTimeString("zh-CN") : "—"}
+        </Typography>
+      </Paper>
 
       {(error || refreshError) && (
         <Alert severity="error">
@@ -359,20 +420,38 @@ export default function EnvCheck() {
         </Alert>
       )}
 
-      {/* 修复任务进行中：阶段 + 实时日志终端（两个 Tab 共享，随时可见） */}
+      {/* 修复任务进行中：浮起任务卡——顶部细进度条（进行中的动感）+
+          阶段 Chip + 日志计数 + 深底实时终端；两个 Tab 共享、随时可见 */}
       {repairJob?.running && (
-        <Alert
-          severity="info"
-          icon={<CircularProgress size={18} color="inherit" />}
-          sx={{ "& .MuiAlert-message": { width: "100%" } }}
+        <Paper
+          elevation={1}
+          sx={{ overflow: "hidden", borderLeft: "4px solid", borderLeftColor: "primary.main" }}
         >
-          <Typography variant="body2" sx={{ fontWeight: 600 }}>
-            {repairJob.target ? `正在修复 ${TARGET_LABEL[repairJob.target] ?? repairJob.target}：` : ""}
-            {REPAIR_STAGE_LABEL[repairJob.stage] ?? repairJob.stage}
-          </Typography>
-          {/* 过程可追溯（解压 → 配置 → 注册 → 验证各阶段的关键动作），自动滚动到最新 */}
-          {repairJob.logs.length > 0 && <JobLogPanel logs={repairJob.logs} autoScroll />}
-        </Alert>
+          <LinearProgress sx={{ height: 3, borderRadius: 0 }} />
+          <Stack direction="row" alignItems="center" spacing={1.25} sx={{ px: 2, py: 1.25 }}>
+            <CircularProgress size={16} sx={{ color: "primary.main" }} />
+            <Typography variant="subtitle2">
+              {repairJob.target
+                ? `正在${repairJob.op === "uninstall" ? "卸载" : "安装"} ${TARGET_LABEL[repairJob.target] ?? repairJob.target}`
+                : "正在执行环境任务"}
+            </Typography>
+            <Chip
+              size="small"
+              variant="outlined"
+              color="primary"
+              label={REPAIR_STAGE_LABEL[repairJob.stage] ?? repairJob.stage}
+            />
+            <Box sx={{ flexGrow: 1 }} />
+            <Typography variant="caption" color="text.secondary">
+              日志 {repairJob.logs.length} 条
+            </Typography>
+          </Stack>
+          {repairJob.logs.length > 0 && (
+            <Box sx={{ px: 2, pb: 1.5 }}>
+              <JobLogPanel logs={repairJob.logs} autoScroll />
+            </Box>
+          )}
+        </Paper>
       )}
 
       {/* 修复结果提示（无需修复 / 配置指引 / 安装完成） */}
@@ -390,17 +469,20 @@ export default function EnvCheck() {
       {/* 任务结束后的完整日志：可回看全过程 + 一键复制传回排查（此前一结束就消失） */}
       {!repairJob?.running && repairJob && <RepairLogView job={repairJob} />}
 
-      <Tabs value={tab} onChange={(_, v: "check" | "repair") => setTab(v)}>
-        <Tab value="check" label="检测结果" />
-        <Tab
-          value="repair"
-          label={
-            <Badge color="error" badgeContent={fail + warn > 0 ? fail + warn : undefined}>
-              修复中心
-            </Badge>
-          }
-        />
-      </Tabs>
+      {/* 页签导航层：白底 Paper 托底，与下方内容区形成「导航 / 内容」两层 */}
+      <Paper variant="outlined" sx={{ overflow: "hidden" }}>
+        <Tabs value={tab} onChange={(_, v: "check" | "repair") => setTab(v)}>
+          <Tab value="check" label="检测结果" />
+          <Tab
+            value="repair"
+            label={
+              <Badge color="error" badgeContent={fail + warn > 0 ? fail + warn : undefined}>
+                修复中心
+              </Badge>
+            }
+          />
+        </Tabs>
+      </Paper>
 
       {tab === "check" && (
         <>
@@ -412,8 +494,8 @@ export default function EnvCheck() {
 
           {!loading && reports.length > 0 && (
             <>
-              {/* 统计带 */}
-              <Paper variant="outlined" sx={{ px: 2, py: 1.5 }}>
+              {/* 统计带：elevation 浮起（与下方贴面表格一浮一贴，拉开层次） */}
+              <Paper elevation={1} sx={{ px: 2, py: 1.5 }}>
                 <Stack direction="row" alignItems="center" flexWrap="wrap" useFlexGap>
                   <Stat value={totalCount} label="检测项总数" />
                   <Divider orientation="vertical" flexItem sx={{ mx: 0.5 }} />
@@ -435,12 +517,33 @@ export default function EnvCheck() {
                 </Stack>
               </Paper>
 
-              {/* 检测结果总表：只展示结果与问题说明，不带修复建议 */}
+              {/* 检测结果总表：区块头（图标章 + 标题 + 说明）与表体 Divider 分区 */}
               <Paper variant="outlined" sx={{ overflow: "hidden" }}>
+                <Stack direction="row" alignItems="center" spacing={1} sx={{ px: 2, py: 1.25 }}>
+                  <Box
+                    sx={{
+                      width: 26,
+                      height: 26,
+                      borderRadius: 1,
+                      display: "grid",
+                      placeItems: "center",
+                      bgcolor: alpha("#1e3f66", 0.08),
+                      color: "primary.main",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <TableChart fontSize="small" />
+                  </Box>
+                  <Typography variant="subtitle2">检测结果总表</Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    按服务分组 · 只展示结果与问题说明
+                  </Typography>
+                </Stack>
+                <Divider />
                 <TableContainer>
                   <Table size="small" sx={{ tableLayout: "fixed" }}>
                     <TableHead>
-                      <TableRow sx={{ bgcolor: "rgba(0,0,0,0.03)" }}>
+                      <TableRow>
                         <TableCell sx={{ width: 150 }}>服务</TableCell>
                         <TableCell sx={{ width: 230 }}>检查项</TableCell>
                         <TableCell sx={{ width: 110 }}>结果</TableCell>
@@ -463,6 +566,15 @@ export default function EnvCheck() {
                             id={firstOfService ? `env-report-${reportId}` : undefined}
                             sx={{
                               "& td": { verticalAlign: "top", py: 1 },
+                              // 服务分组视觉：每组首行品牌色左轨 + 首格浅底，
+                              // 长表里「哪几行属于同一服务」一眼可辨
+                              ...(firstOfService
+                                ? {
+                                    borderLeft: "3px solid",
+                                    borderLeftColor: "primary.main",
+                                    "& td:first-of-type": { bgcolor: alpha("#1e3f66", 0.03) },
+                                  }
+                                : {}),
                               outline:
                                 highlightId === reportId ? "2px solid" : "none",
                               outlineColor: "primary.main",

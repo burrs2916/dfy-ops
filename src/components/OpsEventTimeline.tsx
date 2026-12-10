@@ -3,12 +3,14 @@ import {
   Box,
   Button,
   Chip,
+  Divider,
   IconButton,
   Paper,
   Stack,
   Tooltip,
   Typography,
 } from "@mui/material";
+import { alpha } from "@mui/material/styles";
 import ChevronLeftIcon from "@mui/icons-material/ChevronLeft";
 import ChevronRightIcon from "@mui/icons-material/ChevronRight";
 import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
@@ -103,17 +105,30 @@ export default function OpsEventTimeline({
   };
 
   return (
-    <Paper variant="outlined" sx={{ px: 2, py: 1.5 }}>
-      <Stack direction="row" alignItems="center" spacing={1}>
-        <HistoryIcon fontSize="small" color="primary" />
-        <Typography variant="subtitle2" sx={{ fontWeight: 700, flex: 1 }}>
-          启停事件
-          {scoped.length > 0 && (
-            <Box component="span" sx={{ fontWeight: 400, color: "text.secondary", ml: 1 }}>
-              共 {scoped.length} 条
-            </Box>
-          )}
-        </Typography>
+    <Paper variant="outlined" sx={{ overflow: "hidden" }}>
+      {/* 区块头：浅底图标章 + 标题 + 计数 + 操作（与检测表格同构的头部语言） */}
+      <Stack direction="row" alignItems="center" spacing={1} sx={{ px: 2, py: 1.25 }}>
+        <Box
+          sx={{
+            width: 26,
+            height: 26,
+            borderRadius: 1,
+            display: "grid",
+            placeItems: "center",
+            bgcolor: alpha("#1e3f66", 0.08),
+            color: "primary.main",
+            flexShrink: 0,
+          }}
+        >
+          <HistoryIcon fontSize="small" />
+        </Box>
+        <Typography variant="subtitle2">启停事件</Typography>
+        {scoped.length > 0 && (
+          <Typography variant="caption" color="text.secondary">
+            共 {scoped.length} 条
+          </Typography>
+        )}
+        <Box sx={{ flexGrow: 1 }} />
         <Button
           size="small"
           startIcon={<RefreshIcon />}
@@ -138,27 +153,42 @@ export default function OpsEventTimeline({
           </Tooltip>
         )}
       </Stack>
-      <Typography variant="caption" color="text.secondary" sx={{ display: "block", mb: 1 }}>
+      <Typography variant="caption" color="text.secondary" sx={{ display: "block", px: 2, pb: 1 }}>
         手动启停与安装流程的自动动作全部留痕，便于安全审计；单条可删、支持分页
       </Typography>
+      <Divider />
+      <Box sx={{ px: 1.5, py: 1.5 }}>
       {events === null ? (
-        <Typography variant="body2" color="text.secondary">
+        <Typography variant="body2" color="text.secondary" sx={{ px: 0.5 }}>
           读取事件…
         </Typography>
       ) : shown.length === 0 ? (
-        <Typography variant="body2" color="text.secondary">
+        <Typography variant="body2" color="text.secondary" sx={{ px: 0.5 }}>
           暂无事件——安装组件或点击启停后会在这里记录
         </Typography>
       ) : (
         <>
-          <Stack spacing={0.75} sx={{ mt: 0.5 }}>
+          {/* 事件条目：状态色左轨（成功品牌蓝 / 失败红）+ hover 浅底，
+              从纯文本行变成可扫读的事件流 */}
+          <Stack spacing={0.5}>
             {shown.map((e) => (
               <Stack
                 key={e.id || `${e.ts}-${e.detail.slice(0, 12)}`}
                 direction="row"
                 spacing={1}
                 alignItems="baseline"
-                sx={{ minWidth: 0, flexWrap: "wrap", rowGap: 0.25 }}
+                sx={{
+                  minWidth: 0,
+                  flexWrap: "wrap",
+                  rowGap: 0.25,
+                  px: 1,
+                  py: 0.5,
+                  borderLeft: "3px solid",
+                  borderLeftColor: e.ok ? "primary.main" : "error.main",
+                  borderRadius: 1,
+                  transition: "background-color .12s ease",
+                  "&:hover": { bgcolor: alpha("#1e3f66", 0.03) },
+                }}
               >
                 <Typography
                   variant="caption"
@@ -222,6 +252,7 @@ export default function OpsEventTimeline({
           )}
         </>
       )}
+      </Box>
     </Paper>
   );
 }
