@@ -48,6 +48,7 @@ export function ServiceCard({ s, env }: { s: ServiceStatus; env?: ServiceEnvRepo
   const navigate = useNavigate();
   const refreshServices = useOpsStore((st) => st.refreshServices);
   const refreshEnvFor = useOpsStore((st) => st.refreshEnvFor);
+  const settleService = useOpsStore((st) => st.settleService);
   const [busy, setBusy] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -67,6 +68,10 @@ export function ServiceCard({ s, env }: { s: ServiceStatus; env?: ServiceEnvRepo
       if (label === "启动" || label === "重启") {
         setInfoMsg(`${label}成功`);
       }
+      // 动作返回 ≠ 状态已翻：进程真正起来/退出有延迟（服务启动、kill 传播），
+      // 立即探测一次常拿到旧状态 → 按钮不翻。收敛轮询直到期望态达成；
+      // 期间 busy 保持、按钮禁点，状态一翻 UI 立即跟随
+      await settleService(s.id, label === "停止" ? "stopped" : "running");
       await refreshServices([s.id, ...s.dependsOn]);
       // 启停 = 状态更新：局部重探本服务环境（后端自动扩展依赖它的目标）
       void refreshEnvFor([s.id]);

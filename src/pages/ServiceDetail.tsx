@@ -230,6 +230,12 @@ export default function ServiceDetail() {
       } else {
         // 访问地址在详情页/卡片常驻展示，成功提示不再夹带链接
         setSnack({ open: true, msg: `${label}成功`, severity: "success" });
+        // 动作返回 ≠ 状态已翻：进程真正起来/退出有延迟，立即探测常拿到旧
+        // 状态 → 按钮不翻。收敛轮询直到期望态达成（每轮写回全局 store），
+        // 期间 busy 保持、按钮禁点
+        await useOpsStore
+          .getState()
+          .settleService(id, label === "停止" ? "stopped" : "running");
       }
       await load();
       // 启动/停止/重启 = 显式事件：同步全局 store 状态 + 局部重探该服务环境

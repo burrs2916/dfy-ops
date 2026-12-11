@@ -172,6 +172,11 @@ export default function RepairCenter({
         if (r.ok) {
           // 访问地址改为卡片常驻展示，成功提示不再夹带链接
           setSnack({ open: true, msg: r.message || "操作成功", severity: "success" });
+          // 动作返回 ≠ 状态已翻：Windows 服务启动/停止有延迟，立即探测常拿到
+          // 旧状态 → 按钮不翻。收敛轮询直到期望态达成（每轮写回全局 store）
+          await useOpsStore
+            .getState()
+            .settleService(target, action === "start" ? "running" : "stopped");
         } else {
           setSnack({ open: true, msg: r.error || "操作失败", severity: "error" });
         }

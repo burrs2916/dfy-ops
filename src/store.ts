@@ -42,6 +42,11 @@ interface OpsState {
   refreshEnvFor: (targets: string[]) => Promise<boolean>;
   /** 单服务刷新：状态 + 该服务环境，局部替换，不触发全量探测 */
   refreshServices: (ids: string[]) => Promise<void>;
+  /** 启停/重启后的状态收敛轮询：进程真正出现/退出有延迟（Windows 服务启动、
+   *  JVM 拉起、kill 传播），动作返回后立刻探测一次常拿到旧状态 → 按钮不翻。
+   *  每 1.5s 重探一次直到达成期望态（约 15s 超时）；每轮结果实时写回 store，
+   *  状态一翻按钮/徽章立即跟随。返回是否在超时前达成期望态。 */
+  settleService: (id: string, expect: "running" | "stopped") => Promise<boolean>;
   /** 运维事件时间轴刷新信号：安装/卸载/启停等任务事件落库后递增，
    *  时间轴组件订阅它重取——保证「每个事件发生 → 时间轴立即可见」 */
   eventBump: number;
@@ -186,6 +191,26 @@ export const useOpsStore = create<OpsState>((set, get) => ({
         }
       }),
     );
+  },
+  settleService: async (id, expect) => {
+    const deadline = Date.now() + 15000;
+    const want = expect === "running";
+    // 首轮立即探测（快场景一次命中），此后每 1.5s 一轮直到期望态或超时
+    for (;;) {
+      try {
+        const { status: svc, env } = await api.refreshService(id);
+        set((st) => ({
+          services: st.services.map((s) => (s.id === id ? svc : s)),
+          envMap: { ...st.envMap, [id]: env },
+          lastUpdate: new Date(),
+        }));
+        if (svc.running === want) return true;
+      } catch {
+        /* 单次探测失败忽略，下一轮重试 */
+      }
+      if (Date.now() >= deadline) return false;
+      await new Promise((r) => setTimeout(r, 1500));
+    }
   },
 }));
 

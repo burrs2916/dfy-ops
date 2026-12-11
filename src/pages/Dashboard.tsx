@@ -206,12 +206,33 @@ export default function Dashboard() {
     `成功 ${r.filter((x) => x.ok).length}/${r.length}：` +
     r.map((x) => `${x.ok ? "✓" : "✗"} ${x.id}${x.error ? " " + x.error : ""}`).join("，");
 
+  /** 批量启停收敛轮询：进程真正起来/退出有延迟，动作返回后立即刷新一轮
+   *  常拿到旧状态 → 卡片按钮不翻。每 1.5s 重探一轮目标服务，直到全部达成
+   *  期望态或超时（约 15s）；每轮结果实时写回 store，状态一翻 UI 立即跟随 */
+  const settleBulk = async (expect: "running" | "stopped", ids: string[]) => {
+    const deadline = Date.now() + 15000;
+    const want = expect === "running";
+    for (;;) {
+      await refreshServices(ids);
+      const snap = useOpsStore.getState().services;
+      const allSettled = ids.every((tid) => {
+        const svc = snap.find((x) => x.id === tid);
+        return !svc || svc.running === want;
+      });
+      if (allSettled || Date.now() >= deadline) return;
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  };
+
   const startAll = async () => {
     setBulkBusy("start");
     try {
       const r = await api.startAll();
       // 访问地址由各服务卡片常驻展示，批量结果不再夹带链接
       setSnack({ open: true, msg: "全部启动 " + summarize(r), severity: "success" });
+      // 只收敛后端报告成功的服务（装都没装的等不到，白耗超时）
+      const okIds = r.filter((x) => x.ok).map((x) => x.id);
+      if (okIds.length > 0) await settleBulk("running", okIds);
       refreshAll({ envForce: true });
     } catch (e) {
       setSnack({ open: true, msg: "启动失败：" + (e as Error).message, severity: "error" });
@@ -226,6 +247,8 @@ export default function Dashboard() {
     try {
       const r = await api.stopAll();
       setSnack({ open: true, msg: "全部停止 " + summarize(r), severity: "success" });
+      const okIds = r.filter((x) => x.ok).map((x) => x.id);
+      if (okIds.length > 0) await settleBulk("stopped", okIds);
       refreshAll({ envForce: true });
     } catch (e) {
       setSnack({ open: true, msg: "停止失败：" + (e as Error).message, severity: "error" });
