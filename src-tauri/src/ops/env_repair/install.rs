@@ -864,6 +864,78 @@ fn integrate_greptimedb(
     ))
 }
 
+/// dfy-ui 地图数据部署：按约定文件名 geo*.zip 在资源目录查找并解压到安装根。
+/// 约定：geo-data.zip 放资源目录 dfy-ui/ 下（或其子目录），zip 顶层即 geo/ 目录
+/// （解压后 {install_dir}/geo/ 与 index.html 同级，前端地图功能直接可用）。
+/// 查找范围：安装包所在目录（dfy-ui/）优先，其父目录（资源根）两层内兜底；
+/// 文件名以 geo 开头且不含 dfy-ui（dfy-ui*.zip 是前端安装包，绝不误拿）。
+/// 返回 Some(日志) = 已部署；None = 资源目录没有地图包（前端本体照常安装）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn deploy_geo_data(
+    ui_zip_dir: Option<&std::path::Path>,
+    install_dir: &std::path::Path,
+) -> Result<Option<String>, String> {
+    fn collect_geo_zips(dir: &std::path::Path, depth: u8, out: &mut Vec<std::path::PathBuf>) {
+        if depth > 1 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                collect_geo_zips(&p, depth + 1, out);
+            } else if p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("zip"))
+                .unwrap_or(false)
+            {
+                if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                    let lower = n.to_ascii_lowercase();
+                    if lower.starts_with("geo") && !lower.contains("dfy-ui") {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    // 查找基准：dfy-ui/ 目录优先，资源根（其父目录）兜底
+    let mut geo_zip: Option<std::path::PathBuf> = None;
+    if let Some(d) = ui_zip_dir {
+        let mut found = Vec::new();
+        collect_geo_zips(d, 0, &mut found);
+        if let Some(z) = found.first() {
+            geo_zip = Some(z.clone());
+        } else if let Some(root) = d.parent() {
+            let mut found_root = Vec::new();
+            collect_geo_zips(root, 0, &mut found_root);
+            geo_zip = found_root.first().cloned();
+        }
+    }
+    let Some(z) = geo_zip else {
+        return Ok(None);
+    };
+    let name = z
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    // 已部署过（重装/重试）：旧 geo 目录先清掉，保证版本干净替换
+    let dst_geo = install_dir.join("geo");
+    if dst_geo.is_dir() {
+        std::fs::remove_dir_all(&dst_geo)
+            .map_err(|e| format!("清理旧地图目录 {} 失败：{e}", dst_geo.display()))?;
+    }
+    let files = extract_zip(&z.to_string_lossy(), &install_dir.to_string_lossy())?;
+    Ok(Some(format!(
+        "已部署地图数据 {name}：{} 个文件 → {}（前端地图功能可用）",
+        files.len(),
+        dst_geo.display()
+    )))
+}
+
 /// edge-conductor 程序源：zip 之外的兜底形态。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 enum EdgeSource {
@@ -2342,6 +2414,47 @@ async fn run_zip_install(
             }
             Err(e) => {
                 state.log(format!("警告：开发文件清理任务异常（不影响运行）：{e}"));
+            }
+        }
+    }
+
+    // ===== dfy-ui：地图数据部署（geo*.zip 资源包 → 安装根 geo/）=====
+    // 前端安装包与地图分离打包（dist 包不再内置 1.9G geo）：装完前端后按约定
+    // 文件名 geo*.zip 在资源目录查找（安装包所在 dfy-ui/ 目录优先，资源根兜底），
+    // 解压到安装根——zip 顶层 geo/ 落到 {install_dir}/geo/，与 index.html 同级。
+    // 非致命：资源目录没有地图包/解压失败都不阻塞前端本体，只记日志提示。
+    if target == "dfy-ui" {
+        state.patch(|j| j.stage = "geo".into());
+        let zroot = std::path::Path::new(&zip_path)
+            .parent()
+            .map(|p| p.to_path_buf());
+        let zroot_for_geo = zroot.clone();
+        let idd_for_geo = install_dir.clone();
+        let geo = tokio::task::spawn_blocking(move || {
+            deploy_geo_data(zroot_for_geo.as_deref(), std::path::Path::new(&idd_for_geo))
+        })
+        .await;
+        match geo {
+            Ok(Ok(Some(msg))) => {
+                crate::debug_log::entry(
+                    crate::debug_log::APP_SCOPE,
+                    "INFO",
+                    "install",
+                    "geo_deployed",
+                    &format!("target=dfy-ui {msg}"),
+                );
+                state.log(msg);
+            }
+            Ok(Ok(None)) => {
+                state.log(
+                    "资源目录未找到 geo*.zip，地图数据未部署（地图页面将不可用，其余功能正常）",
+                );
+            }
+            Ok(Err(e)) => {
+                state.log(format!("警告：地图数据部署失败（不影响前端本体）：{e}"));
+            }
+            Err(e) => {
+                state.log(format!("警告：地图数据部署任务异常：{e}"));
             }
         }
     }
