@@ -30,8 +30,6 @@ import {
   ContentCopy,
   ErrorOutline,
   HealthAndSafety,
-  Pause,
-  PlayArrow,
   Refresh,
   TableChart,
 } from "@mui/icons-material";
@@ -167,7 +165,6 @@ export default function EnvCheck() {
   const [refreshing, setRefreshing] = useState(false);
   const [onlyProblems, setOnlyProblems] = useState(false);
   // 轮询开关默认关闭：默认策略「启动检测一次 + 按需手动复检」，与总览一致
-  const [live, setLive] = useState(false);
   // 「去修复」跳入时的目标服务：滚动定位 + 短暂高亮，让用户不用在长页里翻找
   const [highlightId, setHighlightId] = useState<string | null>(null);
 
@@ -215,18 +212,19 @@ export default function EnvCheck() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 实时刷新（默认关闭）：按「设置 → 通用」配置的间隔强制复探（force 跳过
-  // 后端 60s 缓存），使修复后状态自动反映。间隔 0 时不轮询。
+  // 实时刷新（由「设置 → 通用 → 环境复探间隔」统一控制）：按配置间隔强制复探
+  //（force 跳过后端 60s 缓存），使修复后状态自动反映。间隔 0（默认，关闭）时
+  // 不轮询、仅进页面时检测。页头不再放轮询开关按钮——间隔为 0 时它永远显示
+  //「已暂停」且点击无效果（2026-12-12 用户定案：死按钮删除，开关收敛到设置页）。
   const envRefreshMs = useAppSettingsStore((s) => s.settings.envRefreshSecs) * 1000;
   useEffect(() => {
-    if (!live || envRefreshMs <= 0) return;
+    if (envRefreshMs <= 0) return;
     const id = window.setInterval(() => {
       void refreshEnvAll();
     }, envRefreshMs);
     return () => window.clearInterval(id);
-  }, [live, refreshEnvAll, envRefreshMs]);
-  // 「实时中」只在轮询真正生效时显示：间隔为 0（默认关闭）时如实显示已暂停
-  const pollingActive = live && envRefreshMs > 0;
+  }, [refreshEnvAll, envRefreshMs]);
+  const pollingActive = envRefreshMs > 0;
 
   // 手动「重新检查」：强制重探——用户刚修完环境点复检，必须拿到新结论
   const [refreshError, setRefreshError] = useState<string | null>(null);
@@ -391,14 +389,6 @@ export default function EnvCheck() {
           </Stack>
           <Stack direction="row" spacing={1} alignItems="center" sx={{ flexShrink: 0 }}>
             <Button
-              variant="outlined"
-              color={pollingActive ? "success" : "inherit"}
-              startIcon={live ? <Pause /> : <PlayArrow />}
-              onClick={() => setLive((v) => !v)}
-            >
-              {pollingActive ? "实时中" : "已暂停"}
-            </Button>
-            <Button
               variant="contained"
               startIcon={refreshing ? <CircularProgress size={16} color="inherit" /> : <Refresh />}
               onClick={manualRefresh}
@@ -409,8 +399,10 @@ export default function EnvCheck() {
           </Stack>
         </Stack>
         <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1.25 }}>
-          实时刷新{pollingActive ? "中" : "已暂停"} · 上次更新{" "}
-          {lastUpdate ? lastUpdate.toLocaleTimeString("zh-CN") : "—"}
+          {pollingActive
+            ? "实时刷新中 · "
+            : "实时刷新已关闭（可在 设置 → 通用 → 环境复探间隔 开启） · "}
+          上次更新 {lastUpdate ? lastUpdate.toLocaleTimeString("zh-CN") : "—"}
         </Typography>
       </Paper>
 
