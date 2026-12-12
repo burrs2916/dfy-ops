@@ -52,6 +52,29 @@ pub fn spawn(defs: Vec<ServiceDef>, debug_log: Option<String>) {
 
 /// 跑一轮保洁：归档压缩 + 归档清理 + 主日志体积治理，动作与失败都写 debug.log。
 fn run_round(defs: &[ServiceDef], debug_log: Option<&str>) {
+    // 0. 冗余残留回收：旧版本生成的 platform-spawn.log（先于一切，避免被
+    //    轮转改名后残留 .bak-auto-* 占位）
+    let (spawn_removed, spawn_errors) = remove_obsolete_spawn_logs(defs);
+    if spawn_removed > 0 || !spawn_errors.is_empty() {
+        crate::debug_log::entry(
+            JANITOR_SCOPE,
+            if spawn_errors.is_empty() {
+                "INFO"
+            } else {
+                "WARN"
+            },
+            "janitor",
+            "obsolete_spawn_logs_removed",
+            &format!(
+                "回收旧版冗余 spawn 日志 {spawn_removed} 个（stdout 已改内存捕获，不再落盘）{}",
+                if spawn_errors.is_empty() {
+                    String::new()
+                } else {
+                    format!("；失败：{}", spawn_errors.join("；"))
+                }
+            ),
+        );
+    }
     let mut log_paths: Vec<String> = defs
         .iter()
         .flat_map(|d| d.log_paths.iter().cloned())
@@ -155,29 +178,42 @@ fn run_round(defs: &[ServiceDef], debug_log: Option<&str>) {
     }
 }
 
-/// 主日志文件清单：各服务声明的 file 形式 log_paths + 平台自己的 spawn 日志
-/// （install_dir 非空的 def 的 logs/platform-spawn.log）。去重保序。
+/// 主日志文件清单：各服务声明的 file 形式 log_paths。去重保序。
+/// 每个服务目录只保留一份正式日志（2026-12-12 用户定案：一服务一日志）；
+/// platform-spawn.log（stdout 整体落盘，与自写日志一模一样）已移除生成，
+/// 旧版本残留由 run_round 的 obsolete 步骤一次性回收。
 fn main_log_paths(defs: &[ServiceDef]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let mut push = |p: String| {
-        if !out.contains(&p) {
-            out.push(p);
-        }
-    };
     for d in defs {
         for lp in &d.log_paths {
-            if Path::new(lp).is_file() {
-                push(lp.clone());
+            if Path::new(lp).is_file() && !out.contains(lp) {
+                out.push(lp.clone());
             }
-        }
-        if !d.install_dir.is_empty() {
-            push(format!(
-                "{}/logs/platform-spawn.log",
-                d.install_dir.trim_end_matches('/')
-            ));
         }
     }
     out
+}
+
+/// 回收旧版本残留的 platform-spawn.log（stdout 整体落盘，2026-12-12 起已
+/// 不再生成、内容与自写日志一模一样——纯磁盘冗余）。返回 (删除数, 失败明细)。
+fn remove_obsolete_spawn_logs(defs: &[ServiceDef]) -> (u64, Vec<String>) {
+    let mut removed = 0u64;
+    let mut errors: Vec<String> = Vec::new();
+    for d in defs {
+        if d.install_dir.is_empty() {
+            continue;
+        }
+        let p = Path::new(d.install_dir.trim_end_matches('/'))
+            .join("logs")
+            .join("platform-spawn.log");
+        if p.is_file() {
+            match std::fs::remove_file(&p) {
+                Ok(()) => removed += 1,
+                Err(e) => errors.push(format!("{}: {e}", p.display())),
+            }
+        }
+    }
+    (removed, errors)
 }
 
 /// 归档清理核心（与监控中心手动清理同一规则，手动接口复用本函数）：
