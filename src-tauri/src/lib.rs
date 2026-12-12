@@ -80,13 +80,14 @@ fn uses_custom_titlebar() -> bool {
 fn resolve_debug_log_paths() -> debug_log::DebugLogPaths {
     let candidate: Vec<PathBuf> = {
         let mut v: Vec<PathBuf> = Vec::new();
-        // 1. APPDATA（Roaming，用户已知悉并检查的位置：%APPDATA%\dfy-ops\debug.log）
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            v.push(PathBuf::from(&appdata).join("dfy-ops").join("debug.log"));
-        }
-        // 2. data_local_dir 兜底（%LOCALAPPDATA%）
+        // 1. data_local_dir（主路径：%LOCALAPPDATA%\dfy-ops\debug.log——
+        //    2026-12-12 用户定案改回 Local；Roaming 主路径一版即弃）
         if let Some(local) = dirs_next::data_local_dir() {
-            let p = local.join("dfy-ops").join("debug.log");
+            v.push(local.join("dfy-ops").join("debug.log"));
+        }
+        // 2. APPDATA 兜底（Windows Roaming）
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let p = PathBuf::from(&appdata).join("dfy-ops").join("debug.log");
             if !v.contains(&p) {
                 v.push(p);
             }

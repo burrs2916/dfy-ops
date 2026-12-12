@@ -11,6 +11,7 @@ import {
   DialogContentText,
   DialogTitle,
   Divider,
+  IconButton,
   MenuItem,
   Paper,
   Select,
@@ -32,16 +33,18 @@ import Description from "@mui/icons-material/Description";
 import FolderOpen from "@mui/icons-material/FolderOpen";
 import BackupOutlined from "@mui/icons-material/BackupOutlined";
 import DeleteOutline from "@mui/icons-material/DeleteOutline";
+import GetApp from "@mui/icons-material/GetApp";
 import { api } from "../api";
 import { LOG_BG, LOG_TS_RE, ColoredLogLine, normalizeDate, lineLevel } from "../components/LogTerminal";
 import { PageHeader } from "../components/PageHeader";
 
 /**
  * 监控中心：统一管理「本地可收集日志」的服务（2026-11-04 用户定案）。
- * - 左列按服务分组：服务名 + 运行状态 + 组内日志文件（远程服务如 MinIO/VerneMQ
- *   自身日志无法收集，后端已过滤，不在这里运维）
+ * - 左列按服务分组：服务名 + 运行状态 + 组内日志文件；置顶组为「平台系统日志」
+ *   （debug.log 会话诊断 + ops-events.jsonl 审计，2026-12-12 定案系统日志同场运维）
  * - 右侧日志终端：选中文件的尾部 200 行，自动跟随刷新，ERROR/WARN 着色
- * - 日志维护：备份（.bak-时间戳）/ 删除（二次确认），路径白名单由后端校验
+ * - 右上角图标按钮 = 文件维护（保存/备份/删除/打开目录），工具行 = 查看控制
+ *   （刷新/过滤/定位/跟随），底部状态条 = 行数与错误导航（2026-12-12 布局定案）
  */
 
 type LogFileMeta = {
@@ -484,7 +487,7 @@ export default function MonitorCenter() {
     <Box sx={{ p: 2.5, maxWidth: 1680, mx: "auto" }}>
       <PageHeader
         title="监控中心"
-        description="统一管理本地服务的运行日志：按服务分组，活跃（60 秒内有写入）的文件带绿灯；支持备份与删除。远程部署的服务（MinIO/VerneMQ/Redis 等）自身日志无法收集，不在此运维。"
+        description="统一管理本地服务的运行日志与平台系统日志：按服务分组，活跃（60 秒内有写入）的文件带绿灯；右上角图标按钮维护文件（保存/备份/删除/打开目录）。远程部署的服务（MinIO/VerneMQ/Redis 等）自身日志无法收集，不在此运维。"
       />
 
       <Stack direction="row" spacing={1.5} sx={{ mt: 2, mb: 1.5, flexWrap: "wrap" }}>
@@ -667,9 +670,9 @@ export default function MonitorCenter() {
           <Paper variant="outlined" sx={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
             <Stack
               spacing={0.75}
-              // 布局稳定（2026-11-05 用户定案）：上下两层——第一行「服务名+活跃+文件名」
-              // 占满整行，文件名独享剩余宽度基本不截断；第二行工具按钮，窄窗口时在
-              // 按钮区内自行折行（rowGap 保持间距），标题与按钮互不挤压、位置稳定。
+              // 布局（2026-12-12 用户定案）：第一行「服务名+文件名」左、维护图标按钮右——
+              // 备份/删除这类文件操作与标题同层，一眼可见且不挤工具行；第二行查看控制
+              //（刷新/过滤/定位/跟随）统一 30 高度左对齐，窄窗口在行内自行折行。
               sx={{ px: 1.5, py: 1, borderBottom: "1px solid", borderColor: "divider" }}
             >
               <Stack direction="row" spacing={1} alignItems="center">
@@ -688,77 +691,99 @@ export default function MonitorCenter() {
                     {selMeta ? selMeta.file.name : "从左侧选择要查看的日志"}
                   </Typography>
                 </Tooltip>
+                {/* 文件维护：图标按钮右对齐（保存/备份/删除/打开目录），hover 有完整说明 */}
+                <Stack direction="row" spacing={0.25} alignItems="center" sx={{ ml: "auto", flexShrink: 0 }}>
+                  <Tooltip title="保存当前显示的尾部日志（最多 200 行）">
+                    <span>
+                      <IconButton size="small" onClick={downloadLog} disabled={!sel}>
+                        <GetApp sx={{ fontSize: 18 }} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                  <Tooltip title="复制一份为 <原名>.bak-时间戳，留一份现场再清理">
+                    <span>
+                      <IconButton size="small" onClick={() => void doBackup()} disabled={!sel}>
+                        <BackupOutlined sx={{ fontSize: 18 }} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                  <Tooltip title="删除此日志文件；正在写入的服务会自动重建">
+                    <span>
+                      <IconButton size="small" color="error" onClick={() => setConfirmDel(true)} disabled={!sel}>
+                        <DeleteOutline sx={{ fontSize: 18 }} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                  <Tooltip title="在资源管理器中打开此日志所在目录并定位文件">
+                    <span>
+                      <IconButton size="small" onClick={() => void openLogDir()} disabled={!sel}>
+                        <FolderOpen sx={{ fontSize: 18 }} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                </Stack>
               </Stack>
               <Stack direction="row" spacing={1} alignItems="center" sx={{ flexWrap: "wrap", rowGap: 0.75 }}>
-              <FormControlLabel
-                control={<Switch size="small" checked={live} onChange={(e) => setLive(e.target.checked)} />}
-                label={<Typography variant="caption">自动刷新</Typography>}
-                sx={{ mr: 1 }}
-              />
-              <Select
-                size="small"
-                value={intervalSecs}
-                onChange={(e) => setIntervalSecs(Number(e.target.value))}
-                disabled={!live}
-                sx={{ height: 30, fontSize: 12, width: 82 }}
-              >
-                {REFRESH_OPTIONS.map((v) => (
-                  <MenuItem key={v} value={v}>
-                    {v} 秒
-                  </MenuItem>
-                ))}
-              </Select>
-              <Tooltip title="只显示包含关键字的行（对当前尾部 200 行过滤，留空显示全部）">
-                <TextField
-                  size="small"
-                  placeholder="过滤关键字"
-                  value={filter}
-                  onChange={(e) => setFilter(e.target.value)}
-                  sx={{ width: 118, "& input": { fontFamily: MONO_STACK, fontSize: 12 } }}
+                <FormControlLabel
+                  control={<Switch size="small" checked={live} onChange={(e) => setLive(e.target.checked)} />}
+                  label={<Typography variant="caption">自动刷新</Typography>}
+                  sx={{ mr: 0.5 }}
                 />
-              </Tooltip>
-              <Tooltip title="按时间定位日志行：输入 HH:mm:ss 或 yyyy-MM-dd HH:mm:ss，跳到该时间之后的第一条">
-                <Stack direction="row" spacing={0.5} alignItems="center">
+                <Select
+                  size="small"
+                  value={intervalSecs}
+                  onChange={(e) => setIntervalSecs(Number(e.target.value))}
+                  disabled={!live}
+                  sx={{ height: 30, fontSize: 12, width: 82 }}
+                >
+                  {REFRESH_OPTIONS.map((v) => (
+                    <MenuItem key={v} value={v}>
+                      {v} 秒
+                    </MenuItem>
+                  ))}
+                </Select>
+                <Divider orientation="vertical" flexItem sx={{ mx: 0.5, my: 0.5 }} />
+                <Tooltip title="只显示包含关键字的行（对当前尾部 200 行过滤，留空显示全部）">
+                  <TextField
+                    size="small"
+                    placeholder="过滤关键字"
+                    value={filter}
+                    onChange={(e) => setFilter(e.target.value)}
+                    sx={{ width: 130, "& input": { fontFamily: MONO_STACK, fontSize: 12 } }}
+                  />
+                </Tooltip>
+                <Tooltip title="按时间定位日志行：输入 HH:mm:ss 或 yyyy-MM-dd HH:mm:ss，跳到该时间之后的第一条">
                   <TextField
                     size="small"
                     placeholder="10:23:45"
                     value={timeQuery}
                     onChange={(e) => setTimeQuery(e.target.value)}
                     onKeyDown={(e) => e.key === "Enter" && jumpToTime()}
-                    sx={{ width: 120, "& input": { fontFamily: MONO_STACK, fontSize: 12 } }}
+                    sx={{ width: 130, "& input": { fontFamily: MONO_STACK, fontSize: 12 } }}
                   />
-                  <Button size="small" onClick={jumpToTime} disabled={!sel || !lines.length}>
-                    定位
-                  </Button>
-                </Stack>
-              </Tooltip>
-              <Button size="small" startIcon={<Refresh />} onClick={() => void tail()} disabled={tailBusy || !sel}>
-                刷新
-              </Button>
-              <Tooltip title="保存当前显示的尾部日志（最多 200 行）">
-                <span>
-                  <Button size="small" onClick={downloadLog} disabled={!sel}>
-                    保存尾部
-                  </Button>
-                </span>
-              </Tooltip>
-              <Tooltip title="复制一份为 <原名>.bak-时间戳，留一份现场再清理">
-                <span>
-                  <Button size="small" startIcon={<BackupOutlined />} onClick={() => void doBackup()} disabled={!sel}>
-                    备份
-                  </Button>
-                </span>
-              </Tooltip>
-              <Tooltip title="删除此日志文件；正在写入的服务会自动重建">
-                <span>
-                  <Button size="small" color="error" startIcon={<DeleteOutline />} onClick={() => setConfirmDel(true)} disabled={!sel}>
-                    删除
-                  </Button>
-                </span>
-              </Tooltip>
-              <Button size="small" startIcon={<FolderOpen />} onClick={() => void openLogDir()} disabled={!sel}>
-                打开目录
-              </Button>
+                </Tooltip>
+                <Button size="small" onClick={jumpToTime} disabled={!sel || !lines.length}>
+                  定位
+                </Button>
+                <Button size="small" startIcon={<Refresh />} onClick={() => void tail()} disabled={tailBusy || !sel}>
+                  刷新
+                </Button>
+                <ToggleButtonGroup
+                  size="small"
+                  exclusive
+                  value={autoScroll}
+                  onChange={(_, v) => v !== null && setAutoScroll(v)}
+                  sx={{ ml: "auto" }}
+                >
+                  <ToggleButton value={true} sx={{ px: 1.5, py: 0.4, fontSize: 12 }}>
+                    <PlayArrow sx={{ fontSize: 14, mr: 0.25 }} />
+                    跟随
+                  </ToggleButton>
+                  <ToggleButton value={false} sx={{ px: 1.5, py: 0.4, fontSize: 12 }}>
+                    <Pause sx={{ fontSize: 14, mr: 0.25 }} />
+                    停留
+                  </ToggleButton>
+                </ToggleButtonGroup>
               </Stack>
             </Stack>
             <Box
@@ -840,21 +865,6 @@ export default function MonitorCenter() {
               >
                 下一错误
               </Button>
-              <ToggleButtonGroup
-                size="small"
-                exclusive
-                value={autoScroll}
-                onChange={(_, v) => v !== null && setAutoScroll(v)}
-              >
-                <ToggleButton value={true} sx={{ px: 1.5, py: 0.25, fontSize: 12 }}>
-                  <PlayArrow sx={{ fontSize: 14, mr: 0.25 }} />
-                  跟随
-                </ToggleButton>
-                <ToggleButton value={false} sx={{ px: 1.5, py: 0.25, fontSize: 12 }}>
-                  <Pause sx={{ fontSize: 14, mr: 0.25 }} />
-                  停留
-                </ToggleButton>
-              </ToggleButtonGroup>
             </Stack>
           </Paper>
         </Stack>

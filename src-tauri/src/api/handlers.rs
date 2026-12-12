@@ -311,6 +311,54 @@ fn find_def<'a>(state: &'a AppState, id: &str) -> Option<&'a ServiceDef> {
     state.registry.iter().find(|d| d.id == id)
 }
 
+/// 平台自身系统日志的伪服务定义（2026-12-12 用户定案：系统日志进监控中心，
+/// 与业务日志同一套查看/备份/清理/打开目录体验）。debug.log（会话诊断）+
+/// ops-events.jsonl（运维事件审计），都挂在运行期注册的 debug.log 同目录。
+/// 仅用于日志通道：不进 registry，不参与启停/环境检查/看门狗。
+fn platform_log_def() -> Option<ServiceDef> {
+    let dl = crate::debug_log::registered_paths().first()?.clone();
+    let ops_events = dl
+        .parent()
+        .unwrap_or(&dl)
+        .join("ops-events.jsonl")
+        .to_string_lossy()
+        .to_string();
+    Some(ServiceDef {
+        id: "dfy-ops".to_string(),
+        name: "平台系统日志".to_string(),
+        kind: crate::ops::registry::ServiceKind::RustBin,
+        java_major: None,
+        install_dir: String::new(),
+        build_cmd: None,
+        run_cmd: String::new(),
+        ports: vec![],
+        process_names: vec![],
+        product_names: vec![],
+        health_url: None,
+        log_paths: vec![dl.to_string_lossy().to_string(), ops_events],
+        depends_on: vec![],
+        is_daemon: false,
+        third_party: true,
+        remote_only: false,
+        static_site: false,
+        requires: vec![],
+        description: String::new(),
+    })
+}
+
+/// 监控中心日志通道的服务定义解析：registry 声明优先；id="dfy-ops" 走平台
+/// 系统日志伪定义。日志读取/备份/删除/清理/打开目录统一经此入口——白名单
+/// 规则对平台日志与业务日志完全一致，不另开特权通道。
+fn find_log_def(state: &AppState, id: &str) -> Option<ServiceDef> {
+    if let Some(d) = find_def(state, id) {
+        return Some(d.clone());
+    }
+    if id == "dfy-ops" {
+        return platform_log_def();
+    }
+    None
+}
+
 // ===== 环境修复（java 检查项的分级修复入口） =====
 
 #[derive(Debug, Deserialize)]
@@ -860,7 +908,7 @@ pub async fn service_logs(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<LogQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let def = find_def(&state, &id).ok_or(StatusCode::NOT_FOUND)?;
+    let def = find_log_def(&state, &id).ok_or(StatusCode::NOT_FOUND)?;
     let log_paths = def.log_paths.clone();
     let want = q.path.clone();
     let id_ref = id.clone();
@@ -902,9 +950,67 @@ pub struct LogQuery {
 /// 遍历 registry.log_paths：文件直接收录，目录枚举其下 *.log；
 /// 附运行状态、大小、最后修改时间——前端按修改时间倒序展示，
 /// 「有没有在动」一眼可辨（日志停更通常意味着进程卡死或已退出）。
+/// 收集一组声明日志（文件声明或目录声明）的文件清单：主日志 + 归档/备份
+/// 衍生文件（derived 标记）。业务服务与平台系统日志组共用。
+fn decl_log_files(log_paths: &[String]) -> Vec<serde_json::Value> {
+    let mut files: Vec<serde_json::Value> = Vec::new();
+    for p in log_paths {
+        let pb = std::path::Path::new(p);
+        if pb.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(pb) {
+                for e in rd.flatten() {
+                    let ep = e.path();
+                    let fname = e.file_name().to_string_lossy().to_string();
+                    if !crate::ops::logs::is_log_file_name(&fname) {
+                        continue;
+                    }
+                    let mut m = log_file_meta(&ep);
+                    // 带日期后缀的轮转文件按归档件展示：
+                    // 计入归档占用汇总与一键清理（与 logback 归档同待遇）
+                    if !fname.ends_with(".log") {
+                        m["derived"] = serde_json::Value::Bool(true);
+                    }
+                    files.push(m);
+                }
+            }
+        } else if pb.is_file() {
+            files.push(log_file_meta(pb));
+            // 归档/衍生文件一并收录：logback 按天滚动出的
+            // dfy-server.log.2026-11-04.0.gz、轮转的 .prev.log、
+            // 平台备份的 .bak-*。长年运行归档会积累得非常大，
+            // 运维必须在监控中心里看到并可清理（2026-11-04 定案）
+            if let (Some(dir), Some(name)) = (pb.parent(), pb.file_name()) {
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    let prefix = format!("{}.", name.to_string_lossy());
+                    for e in rd.flatten() {
+                        let ep = e.path();
+                        if !ep.is_file() {
+                            continue;
+                        }
+                        let en = e.file_name();
+                        let en = en.to_string_lossy();
+                        if en.starts_with(&prefix) {
+                            let mut m = log_file_meta(&ep);
+                            m["derived"] = serde_json::Value::Bool(true);
+                            files.push(m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| {
+        b["modified"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["modified"].as_u64().unwrap_or(0))
+    });
+    files
+}
+
 pub async fn log_files(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let s = state.clone();
-    let rows = blocking(move || {
+    let mut rows = blocking(move || {
         let snap = ProcSnapshot::capture();
         let deps = dep_states(&s, &snap);
         let running: HashMap<String, bool> =
@@ -916,78 +1022,47 @@ pub async fn log_files(State(state): State<Arc<AppState>>) -> Json<serde_json::V
             // 2026-11-04 用户定案：远程服务不进监控中心，只运维本地）
             .filter(|d| !d.log_paths.is_empty())
             .map(|d| {
-                let mut files: Vec<serde_json::Value> = Vec::new();
-                for p in &d.log_paths {
-                    let pb = std::path::Path::new(p);
-                    if pb.is_dir() {
-                        if let Ok(rd) = std::fs::read_dir(pb) {
-                            for e in rd.flatten() {
-                                let ep = e.path();
-                                let fname = e.file_name().to_string_lossy().to_string();
-                                if !crate::ops::logs::is_log_file_name(&fname) {
-                                    continue;
-                                }
-                                let mut m = log_file_meta(&ep);
-                                // 带日期后缀的轮转文件按归档件展示：
-                                // 计入归档占用汇总与一键清理（与 logback 归档同待遇）
-                                if !fname.ends_with(".log") {
-                                    m["derived"] = serde_json::Value::Bool(true);
-                                }
-                                files.push(m);
-                            }
-                        }
-                    } else if pb.is_file() {
-                        files.push(log_file_meta(pb));
-                        // 归档/衍生文件一并收录：logback 按天滚动出的
-                        // dfy-server.log.2026-11-04.0.gz、轮转的 .prev.log、
-                        // 平台备份的 .bak-*。长年运行归档会积累得非常大，
-                        // 运维必须在监控中心里看到并可清理（2026-11-04 定案）
-                        if let (Some(dir), Some(name)) = (pb.parent(), pb.file_name()) {
-                            if let Ok(rd) = std::fs::read_dir(dir) {
-                                let prefix = format!("{}.", name.to_string_lossy());
-                                for e in rd.flatten() {
-                                    let ep = e.path();
-                                    if !ep.is_file() {
-                                        continue;
-                                    }
-                                    let en = e.file_name();
-                                    let en = en.to_string_lossy();
-                                    if en.starts_with(&prefix) {
-                                        let mut m = log_file_meta(&ep);
-                                        m["derived"] = serde_json::Value::Bool(true);
-                                        files.push(m);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                files.sort_by(|a, b| {
-                    b["modified"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .cmp(&a["modified"].as_u64().unwrap_or(0))
-                });
-                // 归档占用汇总：运维看「积了多少、该不该清」，一键清理看这里
-                let (archive_count, archive_bytes) = files
-                    .iter()
-                    .filter(|f| f["derived"].as_bool().unwrap_or(false))
-                    .fold((0u64, 0u64), |(n, b), f| {
-                        (n + 1, b + f["size"].as_u64().unwrap_or(0))
-                    });
-                serde_json::json!({
-                    "id": d.id,
-                    "name": d.name,
-                    "running": running.get(&d.id).copied().unwrap_or(false),
-                    "archiveCount": archive_count,
-                    "archiveBytes": archive_bytes,
-                    "files": files,
-                })
+                let files = decl_log_files(&d.log_paths);
+                service_log_entry(
+                    &d.id,
+                    &d.name,
+                    running.get(&d.id).copied().unwrap_or(false),
+                    files,
+                )
             })
             .collect::<Vec<_>>()
     })
     .await;
+    // 平台系统日志组（debug.log 会话诊断 + ops-events.jsonl 审计）置顶：
+    // 系统日志与业务日志同场运维，平台自身的问题不用去翻文件系统（2026-12-12 定案）
+    if let Some(pdef) = platform_log_def() {
+        let files = decl_log_files(&pdef.log_paths);
+        rows.insert(0, service_log_entry(&pdef.id, &pdef.name, true, files));
+    }
     Json(serde_json::json!({ "services": rows }))
+}
+
+/// 监控中心单服务组条目：id/name/running + 文件清单 + 归档占用汇总。
+fn service_log_entry(
+    id: &str,
+    name: &str,
+    running: bool,
+    files: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let (archive_count, archive_bytes) = files
+        .iter()
+        .filter(|f| f["derived"].as_bool().unwrap_or(false))
+        .fold((0u64, 0u64), |(n, b), f| {
+            (n + 1, b + f["size"].as_u64().unwrap_or(0))
+        });
+    serde_json::json!({
+        "id": id,
+        "name": name,
+        "running": running,
+        "archiveCount": archive_count,
+        "archiveBytes": archive_bytes,
+        "files": files,
+    })
 }
 
 fn log_file_meta(p: &std::path::Path) -> serde_json::Value {
@@ -1050,9 +1125,8 @@ pub async fn log_cleanup_archives(
     axum::extract::Path(id): axum::extract::Path<String>,
     axum::Json(body): axum::Json<LogCleanupBody>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    // 克隆声明路径后再进 blocking 闭包：find_def 返回的引用借自 state，
-    // 闭包要求 'static，直接捕获 def 编译不过
-    let log_paths: Vec<String> = find_def(&state, &id)
+    // 克隆声明路径后再进 blocking 闭包：定义借自 state，闭包要求 'static
+    let log_paths: Vec<String> = find_log_def(&state, &id)
         .ok_or(StatusCode::NOT_FOUND)?
         .log_paths
         .clone();
@@ -1081,8 +1155,8 @@ pub async fn log_backup(
     axum::extract::Path(id): axum::extract::Path<String>,
     axum::Json(body): axum::Json<LogMaintainBody>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let def = find_def(&state, &id).ok_or(StatusCode::NOT_FOUND)?;
-    if !log_path_allowed(def, &body.path) {
+    let def = find_log_def(&state, &id).ok_or(StatusCode::NOT_FOUND)?;
+    if !log_path_allowed(&def, &body.path) {
         return Ok(Json(
             serde_json::json!({"ok": false, "error": "该文件不在此服务的日志声明范围内"}),
         ));
@@ -1170,8 +1244,8 @@ pub async fn log_delete(
     axum::extract::Path(id): axum::extract::Path<String>,
     axum::Json(body): axum::Json<LogMaintainBody>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let def = find_def(&state, &id).ok_or(StatusCode::NOT_FOUND)?;
-    if !log_path_allowed(def, &body.path) {
+    let def = find_log_def(&state, &id).ok_or(StatusCode::NOT_FOUND)?;
+    if !log_path_allowed(&def, &body.path) {
         return Ok(Json(
             serde_json::json!({"ok": false, "error": "该文件不在此服务的日志声明范围内"}),
         ));
@@ -1195,8 +1269,8 @@ pub async fn log_clear(
     axum::extract::Path(id): axum::extract::Path<String>,
     axum::Json(body): axum::Json<LogMaintainBody>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let def = find_def(&state, &id).ok_or(StatusCode::NOT_FOUND)?;
-    if !log_path_allowed(def, &body.path) {
+    let def = find_log_def(&state, &id).ok_or(StatusCode::NOT_FOUND)?;
+    if !log_path_allowed(&def, &body.path) {
         return Ok(Json(
             serde_json::json!({"ok": false, "error": "该文件不在此服务的日志声明范围内"}),
         ));
@@ -1876,14 +1950,14 @@ pub async fn open_config_dir(
     Path(id): Path<String>,
     Query(q): Query<OpenDirQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let def = find_def(&state, &id).ok_or(StatusCode::NOT_FOUND)?;
+    let def = find_log_def(&state, &id).ok_or(StatusCode::NOT_FOUND)?;
     let want_logs = q.dir.as_deref() == Some("logs");
     let install = std::path::Path::new(&def.install_dir);
     // 监控中心「打开目录」：按选中日志文件的路径打开其所在目录（任意服务通用）。
     // 此前只有 nginx 支持 ?dir=logs，其余服务一律返回「暂不支持」且前端静默吞错，
     // 表现就是点按钮没反应。走日志白名单校验，防任意路径探测。
     if let Some(p) = q.path.as_deref() {
-        if !log_path_allowed(def, p) {
+        if !log_path_allowed(&def, p) {
             return Ok(Json(serde_json::json!({
                 "ok": false,
                 "error": "该文件不在此服务的日志声明范围内",
@@ -1952,7 +2026,7 @@ pub async fn open_config_dir(
                 "error": "该服务暂不支持打开日志目录",
             })));
         }
-        crate::ops::external_config::config_path(&backend_install_dir(&state, def))
+        crate::ops::external_config::config_path(&backend_install_dir(&state, &def))
     };
     let dir = match path.parent() {
         Some(d) => d.to_path_buf(),

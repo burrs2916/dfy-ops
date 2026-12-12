@@ -6,12 +6,11 @@
 //! 参考 biosphere-terminal-app 的 infra/logging/debug_log.rs。
 //!
 //! 单文件写入（解析链在 lib.rs::resolve_debug_log_paths，运行期只有一个 debug.log）：
-//!     %APPDATA%\dfy-ops\debug.log（Roaming，用户已知悉并检查的位置），
-//!     兜底 %LOCALAPPDATA%\dfy-ops\debug.log → exe 同级 → cwd。
+//!     %LOCALAPPDATA%\dfy-ops\debug.log（主路径，2026-12-12 用户定案：就用 Local），
+//!     兜底 %APPDATA%\dfy-ops\debug.log → exe 同级 → cwd。
 //!     历史曾是「多路径同时写」（LOCALAPPDATA/APPDATA/exe 同级各一份、内容相同），
 //!     2026-12-09 按用户要求收敛为单文件，兜底只在解析期逐级退让。
-//!     2026-12-12 起主路径定为 Roaming（用户线上一直在 %APPDATA%\dfy-ops 找日志，
-//!     此前主路径在 LOCALAPPDATA 导致「目录空空如也」的误会），每次启动会话轮转。
+//!     每次启动会话轮转（上一会话留档、本次从空白开始）。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
