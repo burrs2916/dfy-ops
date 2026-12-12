@@ -6,10 +6,12 @@
 //! 参考 biosphere-terminal-app 的 infra/logging/debug_log.rs。
 //!
 //! 单文件写入（解析链在 lib.rs::resolve_debug_log_paths，运行期只有一个 debug.log）：
-//!     dirs_next::data_local_dir  （Windows = %LOCALAPPDATA%\identifier\debug.log，
-//!     macOS = ~/Library/Application Support/identifier/debug.log）——永远有写权限。
+//!     %APPDATA%\dfy-ops\debug.log（Roaming，用户已知悉并检查的位置），
+//!     兜底 %LOCALAPPDATA%\dfy-ops\debug.log → exe 同级 → cwd。
 //!     历史曾是「多路径同时写」（LOCALAPPDATA/APPDATA/exe 同级各一份、内容相同），
 //!     2026-12-09 按用户要求收敛为单文件，兜底只在解析期逐级退让。
+//!     2026-12-12 起主路径定为 Roaming（用户线上一直在 %APPDATA%\dfy-ops 找日志，
+//!     此前主路径在 LOCALAPPDATA 导致「目录空空如也」的误会），每次启动会话轮转。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -33,6 +35,29 @@ pub fn init_paths(paths: DebugLogPaths) {
 /// 供 /api/diagnostics 上报给前端——应用自己报告日志写在哪，用户不用猜。
 pub fn registered_paths() -> Vec<PathBuf> {
     PATHS.get().map(|p| p.as_ref().clone()).unwrap_or_default()
+}
+
+/// 启动会话轮转：上一会话的 debug.log 改名留档（`debug.log.<时间戳>`），
+/// 本次会话从空白开始。留档名以主日志名加「.」开头——日志保洁把它当衍生
+/// 文件管理：先压缩成 .zip，14 天后回收。空文件/改名失败（被占用等）都
+/// 不算错误，直接复用原文件接着写。返回留档文件名（无需留档返回 None）。
+pub fn rotate_session(path: &Path) -> Option<String> {
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        return None;
+    }
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let target = path.with_file_name(format!("debug.log.{ts}"));
+    if std::fs::rename(path, &target).is_ok() {
+        Some(
+            target
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        )
+    } else {
+        None
+    }
 }
 
 /// 单个 debug.log 路径的实时探测结果（诊断自检用）。
@@ -337,6 +362,25 @@ pub fn secret_shape(s: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotate_session_archives_nonempty_log() {
+        let dir = std::env::temp_dir().join(format!("dfy-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("debug.log");
+        // 空文件不留档
+        std::fs::write(&log, b"").unwrap();
+        assert!(rotate_session(&log).is_none(), "空 debug.log 无需轮转");
+        assert!(log.exists());
+        // 非空改名留档，名字保持「主名.」前缀（保洁按衍生文件压缩回收）
+        std::fs::write(&log, b"previous session").unwrap();
+        let archived = rotate_session(&log).expect("非空应留档");
+        assert!(archived.starts_with("debug.log."));
+        assert!(!log.exists(), "原文件改名腾位，本次会话从空白开始");
+        assert!(dir.join(&archived).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn one_line_escapes_newlines() {

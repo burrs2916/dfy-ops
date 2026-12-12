@@ -80,13 +80,13 @@ fn uses_custom_titlebar() -> bool {
 fn resolve_debug_log_paths() -> debug_log::DebugLogPaths {
     let candidate: Vec<PathBuf> = {
         let mut v: Vec<PathBuf> = Vec::new();
-        // 1. data_local_dir（最稳的主路径）
-        if let Some(local) = dirs_next::data_local_dir() {
-            v.push(local.join("dfy-ops").join("debug.log"));
-        }
-        // 2. APPDATA 兜底（Windows）
+        // 1. APPDATA（Roaming，用户已知悉并检查的位置：%APPDATA%\dfy-ops\debug.log）
         if let Ok(appdata) = std::env::var("APPDATA") {
-            let p = PathBuf::from(&appdata).join("dfy-ops").join("debug.log");
+            v.push(PathBuf::from(&appdata).join("dfy-ops").join("debug.log"));
+        }
+        // 2. data_local_dir 兜底（%LOCALAPPDATA%）
+        if let Some(local) = dirs_next::data_local_dir() {
+            let p = local.join("dfy-ops").join("debug.log");
             if !v.contains(&p) {
                 v.push(p);
             }
@@ -191,7 +191,16 @@ pub fn run() {
 
     // debug.log 最先初始化（OnceLock，setup 里的再次 init 是幂等空操作）——
     // 单实例清理发生在任何窗口创建之前，必须先有落日志的地方。
-    debug_log::init_paths(resolve_debug_log_paths());
+    let boot_paths = resolve_debug_log_paths();
+    // 会话轮转（用户要求：每次启动重置）：上一会话的 debug.log 改名留档
+    //（debug.log.<时间戳>），本次会话从空白开始；留档由日志保洁压缩并 14 天回收。
+    // 单实例清理之前做——同目录上一实例的日志现场不丢。
+    for p in boot_paths.iter() {
+        if let Some(archived) = debug_log::rotate_session(p) {
+            tracing::info!("[debug.log] 上一会话日志已留档：{archived}");
+        }
+    }
+    debug_log::init_paths(boot_paths);
     debug_log::write("===== DFY Ops debug.log 启动 =====");
     #[cfg(target_os = "windows")]
     enforce_single_instance();
@@ -269,9 +278,13 @@ pub fn run() {
             // （用户显式 stop 的会被抑制；重启间隔 30s 冷却防 crash-loop）。
             ops::watchdog::spawn(procs.clone(), state.registry.clone(), 15);
 
-            // 日志自动保洁：归档/备份 14 天自动清、主日志超 20MB 自动轮转留现场
-            //（启动 60s 后首轮，之后每 24h 一轮；动作与失败都写 debug.log）
-            ops::log_janitor::spawn(state.registry.clone());
+            // 日志自动保洁：归档/备份 14 天自动清、主日志超 20MB 自动轮转留现场，
+            // 留档压缩成 .zip（启动 60s 后首轮，之后每 24h 一轮；动作与失败都写 debug.log）。
+            // debug.log 自身与它的会话留档也纳入保洁（同目录同规则）。
+            ops::log_janitor::spawn(
+                state.registry.clone(),
+                paths.first().map(|p| p.to_string_lossy().to_string()),
+            );
 
             std::thread::spawn(move || {
                 let rt = match tokio::runtime::Runtime::new() {

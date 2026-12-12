@@ -35,25 +35,53 @@ const INTERVAL: Duration = Duration::from_secs(24 * 3600);
 const FIRST_DELAY: Duration = Duration::from_secs(60);
 
 /// 启动日志保洁线程（独立 std 线程，与保活看门狗同模式）。
-pub fn spawn(defs: Vec<ServiceDef>) {
+/// `debug_log`：平台自身 debug.log 的绝对路径——纳入同一套保洁规则
+///（会话留档压缩、衍生文件 14 天回收）；None 时只管各服务声明的日志。
+pub fn spawn(defs: Vec<ServiceDef>, debug_log: Option<String>) {
     std::thread::Builder::new()
         .name("log-janitor".into())
         .spawn(move || {
             std::thread::sleep(FIRST_DELAY);
             loop {
-                run_round(&defs);
+                run_round(&defs, debug_log.as_deref());
                 std::thread::sleep(INTERVAL);
             }
         })
         .expect("日志保洁线程启动失败");
 }
 
-/// 跑一轮保洁：归档清理 + 主日志体积治理，动作与失败都写 debug.log。
-fn run_round(defs: &[ServiceDef]) {
-    let log_paths: Vec<String> = defs
+/// 跑一轮保洁：归档压缩 + 归档清理 + 主日志体积治理，动作与失败都写 debug.log。
+fn run_round(defs: &[ServiceDef], debug_log: Option<&str>) {
+    let mut log_paths: Vec<String> = defs
         .iter()
         .flat_map(|d| d.log_paths.iter().cloned())
         .collect();
+    if let Some(dl) = debug_log {
+        if !log_paths.iter().any(|p| p == dl) {
+            log_paths.push(dl.to_string());
+        }
+    }
+
+    // 1. 压缩留档：未压缩的归档/会话留档压成同名 .zip（先压再清，zip 进 14 天回收）
+    let (compressed, cbytes, cerrs) = compress_uncompressed_archives(&log_paths);
+    if compressed > 0 || !cerrs.is_empty() {
+        crate::debug_log::entry(
+            JANITOR_SCOPE,
+            if cerrs.is_empty() { "INFO" } else { "WARN" },
+            "janitor",
+            "archives_compressed",
+            &format!(
+                "压缩 {compressed} 个日志留档为 .zip，占用 {cbytes} 字节{}",
+                if cerrs.is_empty() {
+                    String::new()
+                } else {
+                    format!("；失败：{}", cerrs.join("；"))
+                }
+            ),
+        );
+    }
+
+    // 2. 归档清理：14 天回收
     let (removed, bytes, errors) = cleanup_archives(&log_paths, KEEP_DAYS);
     if removed > 0 || !errors.is_empty() {
         crate::debug_log::entry(
@@ -76,7 +104,34 @@ fn run_round(defs: &[ServiceDef]) {
     let mut failed: Vec<String> = Vec::new();
     for path in main_log_paths(defs) {
         match rotate_if_over(Path::new(&path), MAIN_LOG_MAX_BYTES) {
-            Ok(true) => rotated.push(path),
+            Ok(true) => {
+                // 轮转出的留档立即压缩成 .bak-auto-*.zip，不再占原始体积；
+                // 顺带把同目录此前未压成的旧留档一并补压
+                let main_name = Path::new(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let prefix = format!("{main_name}.bak-auto-");
+                if let Some(dir) = Path::new(&path).parent() {
+                    if let Ok(rd) = std::fs::read_dir(dir) {
+                        for p in rd.flatten().map(|e| e.path()) {
+                            let ok_name = p
+                                .file_name()
+                                .map(|n| {
+                                    let n = n.to_string_lossy();
+                                    n.starts_with(&prefix) && !n.ends_with(".zip")
+                                })
+                                .unwrap_or(false);
+                            if ok_name {
+                                if let Err(e) = compress_archive(&p) {
+                                    failed.push(format!("{}: 压缩失败 {e}", p.display()));
+                                }
+                            }
+                        }
+                    }
+                }
+                rotated.push(path)
+            }
             Ok(false) => {}
             Err(e) => failed.push(format!("{path}: {e}")),
         }
@@ -209,6 +264,78 @@ pub fn rotate_if_over(path: &Path, max_bytes: u64) -> Result<bool, String> {
     Ok(true)
 }
 
+/// 把单个日志留档压成同名 .zip（Windows 资源管理器可直接打开核对内容），
+/// 成功后删除原文件，返回压缩后字节。目标已存在（重名）报错不覆盖。
+/// 会话轮转的 debug.log.<时间戳>、轮转的 .bak-auto-*、logback 未压的 .1/.2
+/// 都走这里；已是 .zip/.gz 的归档由调用方跳过，绝不二次压缩。
+pub fn compress_archive(path: &Path) -> Result<u64, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .ok_or_else(|| "无法取得文件名".to_string())?;
+    let target = path.with_file_name(format!("{file_name}.zip"));
+    if target.exists() {
+        return Err(format!("压缩目标 {} 已存在", target.display()));
+    }
+    let f = std::fs::File::create(&target).map_err(|e| e.to_string())?;
+    let mut zw = zip::ZipWriter::new(f);
+    let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    zw.start_file(file_name.as_str(), opts)
+        .map_err(|e| e.to_string())?;
+    std::io::copy(&mut data.as_slice(), &mut zw).map_err(|e| e.to_string())?;
+    zw.finish().map_err(|e| e.to_string())?;
+    std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    Ok(std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0))
+}
+
+/// 扫描各声明日志的同目录，把**未压缩**的衍生留档（`<主名>.` 开头、非
+/// .pid/.zip/.gz——包括 debug.log 的会话轮转留档）压成 .zip 后删原文件。
+/// 返回 (压缩数, 压缩后总字节, 失败明细)。与 cleanup_archives 同目录同前缀
+/// 规则，先压后清：zip 留档同样走 14 天回收。
+pub fn compress_uncompressed_archives(log_paths: &[String]) -> (u64, u64, Vec<String>) {
+    let mut compressed = 0u64;
+    let mut bytes = 0u64;
+    let mut errors: Vec<String> = Vec::new();
+    for lp in log_paths {
+        let lpb = Path::new(lp);
+        if lpb.is_dir() {
+            continue;
+        }
+        let (dir, name) = match (lpb.parent(), lpb.file_name()) {
+            (Some(d), Some(n)) => (d.to_path_buf(), n.to_string_lossy().to_string()),
+            _ => continue,
+        };
+        let prefix = format!("{name}.");
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let ep = e.path();
+            if !ep.is_file() {
+                continue;
+            }
+            let en = e.file_name().to_string_lossy().to_string();
+            if !en.starts_with(&prefix)
+                || en.ends_with(".pid")
+                || en.ends_with(".zip")
+                || en.ends_with(".gz")
+            {
+                continue;
+            }
+            match compress_archive(&ep) {
+                Ok(zb) => {
+                    compressed += 1;
+                    bytes += zb;
+                }
+                Err(e) => errors.push(format!("{en}: {e}")),
+            }
+        }
+    }
+    (compressed, bytes, errors)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +423,49 @@ mod tests {
         let dir = tmp_dir("rot2");
         let missing = dir.join("nope.log");
         assert!(!rotate_if_over(&missing, 10).unwrap(), "文件不存在=未超限");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compress_archive_zips_and_removes_source() {
+        let dir = tmp_dir("zip");
+        let src = dir.join("debug.log.20261212-101500");
+        fs::write(&src, b"session log body").unwrap();
+        let zb = compress_archive(&src).expect("压缩成功");
+        assert!(!src.exists(), "原文件删除");
+        let zp = dir.join("debug.log.20261212-101500.zip");
+        assert!(zp.exists());
+        assert_eq!(fs::metadata(&zp).unwrap().len(), zb);
+        // zip 内容可读回
+        let mut f = fs::File::open(&zp).unwrap();
+        let mut ar = zip::ZipArchive::new(&mut f).unwrap();
+        assert_eq!(ar.len(), 1);
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut ar.by_index(0).unwrap(), &mut out).unwrap();
+        assert_eq!(out, "session log body");
+        // 已压缩的不重复压：zip 前缀匹配但 .zip 后缀跳过
+        let (n, _, errs) =
+            compress_uncompressed_archives(&[dir.join("debug.log").to_string_lossy().to_string()]);
+        assert!(errs.is_empty());
+        assert_eq!(n, 0, "已是 .zip 的留档不二次压缩");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compress_uncompressed_archives_compresses_session_rotations() {
+        let dir = tmp_dir("sess");
+        let main = dir.join("debug.log");
+        fs::write(&main, b"current").unwrap(); // 主日志本体永不压
+        fs::write(dir.join("debug.log.20261212-090000"), b"old session").unwrap();
+        let (n, _, errs) = compress_uncompressed_archives(&[main.to_string_lossy().to_string()]);
+        assert!(errs.is_empty());
+        assert_eq!(n, 1);
+        assert!(main.exists(), "主日志本体不动");
+        assert!(
+            dir.join("debug.log.20261212-090000.zip").exists(),
+            "会话留档压成 .zip（14 天后由 cleanup_archives 回收）"
+        );
+        assert!(!dir.join("debug.log.20261212-090000").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
