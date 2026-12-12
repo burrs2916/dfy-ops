@@ -1939,6 +1939,49 @@ fn locate_home(dest: &std::path::Path, marker: &str) -> Result<String, String> {
     ))
 }
 
+/// artifact 下载壳自动拆解：GitHub Actions 下载到本地的 artifact 自带一层外层
+/// zip（外层里只装着真正的安装包 zip）。用户把 artifact 原样拖进资源目录时，
+/// 解出的顶层全是 .zip 文件——不拆壳 locate_home 必报「未找到标志文件」。
+/// 顶层**全部**是 .zip 文件时逐个解包进目标目录并删壳；出现任何真实内容
+/// （目录/index.html 等）即停。最多拆 max_depth 层（防异常嵌套）。
+#[cfg(target_os = "windows")]
+fn unwrap_zip_shells(dest: &std::path::Path, max_depth: u8) -> Result<(), String> {
+    let is_zip = |p: &std::path::Path| {
+        p.is_file()
+            && p.extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("zip"))
+                .unwrap_or(false)
+    };
+    for _ in 0..max_depth {
+        let entries: Vec<std::path::PathBuf> = match std::fs::read_dir(dest) {
+            Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+            Err(e) => return Err(format!("读取解压目录失败：{e}")),
+        };
+        if entries.is_empty() || !entries.iter().all(|p| is_zip(p)) {
+            break; // 顶层为空或已有真实内容：不是下载壳，原样安装
+        }
+        for zp in &entries {
+            extract_zip(&zp.to_string_lossy(), &dest.to_string_lossy())?;
+            let _ = std::fs::remove_file(zp); // 壳删掉：不残留、不再被扫出
+        }
+    }
+    Ok(())
+}
+
+/// 目标目录顶层清单（错误消息用，最多 8 项）。
+#[cfg(target_os = "windows")]
+fn top_level_names(dest: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dest)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// 写配置 + 初始化数据（mysql 初始化数据目录较慢，分钟级属正常）。
 #[cfg(target_os = "windows")]
 fn configure_zip_target(target: &str, home: &str) -> Result<String, String> {
@@ -2320,16 +2363,21 @@ async fn run_zip_install(
         let zp = zip_path.clone();
         let dd = install_dir.clone();
         tokio::task::spawn_blocking(move || {
-            extract_zip(&zp, &dd).and_then(|zip_top| {
-                // 双清单并排定责：包内顶层 vs 目标目录顶层当场对比——
-                // 包内有 {marker} 而目标没有 = 解压未生效；两边都没有 = 包本身不完整
-                locate_home(std::path::Path::new(&dd), marker).map_err(|dest_err| {
-                    format!(
-                        "{dest_err}；安装包顶层：[{}]（包内有 {marker} 而目标没有 → 解压未生效；包内也没有 → 安装包本身不完整）",
-                        zip_top.join(", ")
-                    )
+            let dd_path = std::path::Path::new(&dd);
+            extract_zip(&zp, &dd)
+                // artifact 下载壳自动拆解：顶层全是 .zip（外壳包着安装包）时逐层解开
+                .and_then(|_| unwrap_zip_shells(dd_path, 2))
+                .and_then(|()| {
+                    // 双清单并排定责：包内顶层 vs 目标目录顶层当场对比——
+                    // 包内有 {marker} 而目标没有 = 解压未生效；两边都没有 = 包本身不完整
+                    let top = top_level_names(dd_path);
+                    locate_home(dd_path, marker).map_err(|dest_err| {
+                        format!(
+                            "{dest_err}；安装包顶层：[{}]（包内有 {marker} 而目标没有 → 解压未生效；包内也没有 → 安装包本身不完整）",
+                            top.join(", ")
+                        )
+                    })
                 })
-            })
         })
         .await
     };
@@ -3435,6 +3483,63 @@ server {
                 super::locate_home(&dest, "no-such-marker.txt").expect_err("没有标志文件必须失败");
             assert!(err.contains("目标目录顶层"), "错误应带目标顶层：{err}");
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// artifact 下载壳回归锚点：外层 zip 只装着内层安装包 zip（用户把 Actions
+    /// artifact 原样拖进资源目录的真实形态）。extract 后顶层全是 .zip →
+    /// unwrap_zip_shells 必须拆壳，locate_home 随后能找到标志文件；壳文件删除。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn unwrap_zip_shells_peels_artifact_shell() {
+        use std::io::Write as _;
+
+        let base = std::env::temp_dir().join(format!("dfy-ops-shell-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let shell = base.join("artifact.zip");
+        let dest = base.join("out");
+
+        // 内层安装包：index.html 在顶层
+        let inner = base.join("inner.zip");
+        {
+            let f = std::fs::File::create(&inner).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
+            zw.start_file("index.html", opts).unwrap();
+            zw.write_all(b"<html>ok</html>").unwrap();
+            zw.finish().unwrap();
+        }
+        // 外层 artifact 壳：只装 inner.zip
+        {
+            let f = std::fs::File::create(&shell).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
+            zw.start_file("dfy-ui-dist.zip", opts).unwrap();
+            zw.write_all(std::fs::read(&inner).unwrap().as_slice())
+                .unwrap();
+            zw.finish().unwrap();
+        }
+
+        extract_zip(shell.to_str().unwrap(), dest.to_str().unwrap()).expect("外壳解压成功");
+        assert!(super::unwrap_zip_shells(&dest, 2).is_ok(), "拆壳不应报错");
+        assert!(
+            dest.join("index.html").is_file(),
+            "拆壳后标志文件必须在顶层（此前正是这里报「未找到标志文件」）"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dest)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".zip"))
+            .collect();
+        assert!(leftovers.is_empty(), "壳必须删干净，残留：{leftovers:?}");
+
+        // 真实内容不被误拆：顶层有 index.html（非 zip）时拆壳为 no-op
+        std::fs::write(dest.join("readme.txt"), b"hello").unwrap();
+        assert!(super::unwrap_zip_shells(&dest, 2).is_ok());
+        assert!(dest.join("readme.txt").is_file(), "真实内容不得被动");
 
         let _ = std::fs::remove_dir_all(&base);
     }

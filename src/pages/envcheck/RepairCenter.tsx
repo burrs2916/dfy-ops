@@ -340,6 +340,16 @@ export default function RepairCenter({
   const renderCard = (t: string) => {
     const st = installedOf(t);
     const pkg = bestPkg(t);
+    // dfy-ui 双包布局：地图数据包（geo*.zip）与前端主包同放约定目录——
+    // 不作为主包候选（后端 find_pkg 已排除），但要展示出来，用户能确认
+    // 「两个包都被检测到了」；安装时后端 deploy_geo_data 自动部署到站点根
+    const geoPkg =
+      t === "dfy-ui"
+        ? (scan?.files.find((f) => {
+            const n = f.fileName.toLowerCase();
+            return n.startsWith("geo") && n.endsWith(".zip");
+          }) ?? null)
+        : null;
     const runningThis = repairRunning && activeTarget === t;
     const conventionHint = `${resourceDir || "<资源目录>"}\\${CONVENTION_DIR[t]}\\`;
 
@@ -572,11 +582,18 @@ export default function RepairCenter({
       );
     } else if (pkg) {
       statusLine = (
-        <Stack direction="row" spacing={1} alignItems="center" sx={{ minWidth: 0 }}>
+        <Stack direction="row" spacing={1} alignItems="flex-start" sx={{ minWidth: 0 }}>
           <Chip size="small" variant="outlined" label="未安装" />
-          <Typography variant="body2" color="text.secondary" sx={{ wordBreak: "break-all" }}>
-            已识别安装包 <b>{pkg.fileName}</b>（{fmtSize(pkg.sizeBytes)}{pkg.inConventionDir ? "，约定目录" : ""}）
-          </Typography>
+          <Stack spacing={0.25} sx={{ minWidth: 0 }}>
+            <Typography variant="body2" color="text.secondary" sx={{ wordBreak: "break-all" }}>
+              已识别安装包 <b>{pkg.fileName}</b>（{fmtSize(pkg.sizeBytes)}{pkg.inConventionDir ? "，约定目录" : ""}）
+            </Typography>
+            {geoPkg && (
+              <Typography variant="body2" color="text.secondary" sx={{ wordBreak: "break-all" }}>
+                地图数据包 <b>{geoPkg.fileName}</b>（{fmtSize(geoPkg.sizeBytes)}）· 安装时自动部署到站点根
+              </Typography>
+            )}
+          </Stack>
         </Stack>
       );
       actions = (
