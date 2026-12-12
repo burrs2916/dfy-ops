@@ -1898,21 +1898,36 @@ pub async fn service_action(
     .await;
     match res {
         Ok(()) => {
+            // SCM start/stop 是异步发起：STATE 翻转需要时间（mysqld 冷启动/InnoDB
+            // 崩溃恢复可达数十秒）。单次立即复核必然误报——线上日志实证：271ms
+            // 复核「已停止」判失败（service_state_mismatch），随后服务其实正常
+            // 起来了。改为收敛轮询至目标状态：mysql 预算 30s（崩溃恢复慢），其余 10s。
+            let budget_secs = if req.target == "mysql" { 30 } else { 10 };
             let svc2 = svc.clone();
-            let running = blocking(move || crate::ops::env_repair::service_running(&svc2)).await;
+            let want_running = verb == "start";
+            let running = blocking(move || {
+                for _ in 0..budget_secs * 2 {
+                    if crate::ops::env_repair::service_running(&svc2) == want_running {
+                        return want_running;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                crate::ops::env_repair::service_running(&svc2)
+            })
+            .await;
             crate::debug_log::entry(
                 crate::ops::process::PROC_SCOPE,
                 "INFO",
                 "service_action",
                 "service_done",
                 &format!(
-                    "target={} net {verb} 执行成功，复核 {}，耗时={:?}",
+                    "target={} SCM {verb} 发起成功，轮询复核 {}，耗时={:?}",
                     req.target,
                     if running { "运行中" } else { "已停止" },
                     t0.elapsed()
                 ),
             );
-            // net stop 后 STATE 短暂过渡，以复核为准；失败给出明确原因
+            // 轮询超时仍未达目标：STATE 过渡失败或服务异常——给出明确原因
             if running == (verb == "start") {
                 state.repair.log(format!("{label} 完成"));
                 crate::ops_events::record(
@@ -1934,21 +1949,23 @@ pub async fn service_action(
                     "WARN",
                     "service_action",
                     "service_state_mismatch",
-                    &format!("target={} net {verb} 后状态未达预期（当前{}），可能 STATE 处于过渡态或服务异常",
-                        req.target, if running { "运行中" } else { "已停止" }),
+                    &format!("target={} SCM {verb} 发起成功但 {}s 内未达目标状态（当前{}），服务可能异常",
+                        req.target, budget_secs, if running { "运行中" } else { "已停止" }),
                 );
+                // mysql 启动超时：附 data/*.err 尾部（崩溃恢复失败的第一现场）
+                let detail = {
+                    let e = format!("SCM {verb} 发起成功但 {budget_secs}s 内未进入目标状态");
+                    service_error_detail(&state, &req.target, &req.action, &e)
+                };
                 crate::ops_events::record(
                     "user",
                     &req.target,
                     &req.action,
                     false,
-                    &format!(
-                        "{label}后状态未达预期（当前{}）",
-                        if running { "运行中" } else { "已停止" }
-                    ),
+                    &detail,
                 );
                 Json(
-                    serde_json::json!({ "ok": false, "error": format!("{label}后状态未达预期（当前{}），可在服务管理器查看详情", if running { "运行中" } else { "已停止" }) }),
+                    serde_json::json!({ "ok": false, "error": detail }),
                 )
             }
         }

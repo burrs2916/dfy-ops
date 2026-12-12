@@ -964,6 +964,13 @@ fn decl_log_files(log_paths: &[String]) -> Vec<serde_json::Value> {
                     if !crate::ops::logs::is_log_file_name(&fname) {
                         continue;
                     }
+                    // platform-spawn.log（stdout 捕获）不进目录型声明清单：服务自身
+                    // 已写正式日志（dfy-server.log / api.log），stdout 里是同一份
+                    // 内容，监控中心逐个展示两份一模一样的日志纯属冗余
+                    //（2026-12-12 用户定案）。文件保留在磁盘供崩溃排障。
+                    if fname == "platform-spawn.log" {
+                        continue;
+                    }
                     let mut m = log_file_meta(&ep);
                     // 带日期后缀的轮转文件按归档件展示：
                     // 计入归档占用汇总与一键清理（与 logback 归档同待遇）

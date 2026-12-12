@@ -135,13 +135,11 @@ fn builtin() -> Vec<ServiceDef> {
             process_names: vec!["java".into(), "dfy-server".into()],
             product_names: vec![],
             health_url: None,
-            // 运行日志：外部配置 logging.file.name（相对运行目录）→ install_dir/logs/dfy-server.log；
-            // platform-spawn.log 是 JVM stdout（每次启动覆盖写）——Spring Boot 尚未
-            // 写出日志文件时的第一现场（参数错误/类加载失败），监控中心一并纳入
-            log_paths: vec![
-                "C:/services/dfy-boot-base/logs/dfy-server.log".into(),
-                "C:/services/dfy-boot-base/logs/platform-spawn.log".into(),
-            ],
+            // 运行日志：外部配置 logging.file.name（相对运行目录）→ install_dir/logs/dfy-server.log。
+            // platform-spawn.log（JVM stdout 捕获）不再进监控列表（2026-12-12 用户定案：
+            // 与 dfy-server.log 内容一模一样，冗余）——文件仍在磁盘，启动失败诊断
+            //（orchestrator/handlers_repair 的 spawn_log_tail）依然直接读它。
+            log_paths: vec!["C:/services/dfy-boot-base/logs/dfy-server.log".into()],
             depends_on: vec!["mysql".into(), "redis".into()],
             is_daemon: true,
             third_party: false,
