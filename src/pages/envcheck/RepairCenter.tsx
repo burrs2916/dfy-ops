@@ -253,7 +253,15 @@ export default function RepairCenter({
     onUninstall(t.target, removeData);
   }, [uninstallTarget, removeData, onUninstall]);
 
-  const identified = scan?.files.filter((f) => f.target) ?? [];
+  // 待安装候选：与后端 find_pkg 口径完全一致——geo*.zip 是地图数据资源包
+  // （dfy-ui 安装时由后端 deploy_geo_data 自动解压部署），不是前端安装主包。
+  // 不排除的话，geo-data.zip 被目录兜底归到 dfy-ui 后，「取最大」规则会让
+  // 366M 地图包盖过 4.7M 的 dfy-ui-dist.zip 显示在待安装卡片上。
+  const identified =
+    scan?.files.filter((f) => {
+      const n = f.fileName.toLowerCase();
+      return !!f.target && !(n.endsWith(".zip") && n.startsWith("geo"));
+    }) ?? [];
   // 每个目标的最佳包（与后端 find_zip/find_msi 取包口径一致：约定目录内优先，再比大小）
   const bestPkg = useCallback(
     (t: string) => {

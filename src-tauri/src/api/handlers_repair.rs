@@ -852,7 +852,13 @@ fn mysql_error_log_tail(state: &AppState) -> String {
 }
 
 /// MySQL 启动失败时把 error log 尾部附到错误详情（其余服务原样返回）。
-fn service_error_detail(state: &AppState, target: &str, action: &str, err: &str) -> String {
+/// pub(crate)：服务总览的 MySQL SCM 重启通道（handlers.rs）复用同一诊断出口。
+pub(crate) fn service_error_detail(
+    state: &AppState,
+    target: &str,
+    action: &str,
+    err: &str,
+) -> String {
     #[cfg(target_os = "windows")]
     {
         if target == "mysql" && action == "start" {
