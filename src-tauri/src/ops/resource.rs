@@ -308,7 +308,12 @@ fn find_pkg(dir: &str, target: &str, ext: &str) -> Option<ResourceFile> {
         .files
         .into_iter()
         .filter(|f| {
-            f.target.as_deref() == Some(target) && f.file_name.to_lowercase().ends_with(ext)
+            f.target.as_deref() == Some(target)
+                && f.file_name.to_lowercase().ends_with(ext)
+                // geo*.zip 是地图数据资源包（dfy-ui 安装管线由 deploy_geo_data
+                // 专用查找解压），绝不作为软件安装主包——否则目录兜底归类会让
+                // 366M 的 geo-data.zip 以「取最大」规则盖过 4.7M 的前端安装包
+                && !(ext == ".zip" && f.file_name.to_lowercase().starts_with("geo"))
         })
         .max_by_key(|f| (f.in_convention_dir, f.size_bytes))
 }
@@ -554,6 +559,39 @@ mod tests {
         assert!(
             jdk.file_name.starts_with("OpenJDK17U"),
             "java 的 zip 应命中 JDK/ 约定目录内的包"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// dfy-ui 双包布局回归锚点（用户真实资源目录）：
+    /// `dfy-ui/` 约定目录里同时放前端安装包 dfy-ui-dist.zip（小）与地图数据包
+    /// geo-data.zip（大）。分类器兜底会把 geo-data.zip 归到 dfy-ui（文件名无识别词），
+    /// 但 find_pkg 选主包必须排除 geo*.zip——否则「取最大」规则会让地图包盖过前端包，
+    /// 安装管线把没有 index.html 的地图包当前端装（必失败）。地图包由
+    /// deploy_geo_data 专用查找解压，不在本函数职责内。
+    #[test]
+    fn find_zip_excludes_geo_data_from_ui_main_package() {
+        let base = std::env::temp_dir().join(format!("dfy-res-geo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ui_dir = base.join("dfy-ui");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::write(ui_dir.join("dfy-ui-dist.zip"), b"x").unwrap();
+        // 地图包远大于前端包，模拟真实体积差（4.7M vs 366M）
+        std::fs::write(ui_dir.join("geo-data.zip"), b"xxxxxxxxxx").unwrap();
+
+        let scan = scan(base.to_str().unwrap());
+        let f = |n: &str| scan.files.iter().find(|f| f.file_name == n).unwrap();
+        assert_eq!(
+            f("geo-data.zip").target.as_deref(),
+            Some("dfy-ui"),
+            "geo-data.zip 文件名无识别词，由目录兜底归类到 dfy-ui"
+        );
+
+        let zip = find_zip(base.to_str().unwrap(), "dfy-ui").unwrap();
+        assert_eq!(
+            zip.file_name, "dfy-ui-dist.zip",
+            "geo*.zip 必须排除出主包选择，体积更小的前端包胜出"
         );
 
         let _ = std::fs::remove_dir_all(&base);
