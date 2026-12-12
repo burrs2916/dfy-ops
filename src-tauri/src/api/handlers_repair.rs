@@ -445,24 +445,6 @@ pub(crate) fn port_holder(_port: u16) -> Option<(u32, String)> {
     None
 }
 
-/// 读 spawn 日志文件尾部（最多 25 行）——进程秒退时把 nginx/java 的报错
-/// 直接带回给前端与 debug.log。文件不存在返回占位说明。
-fn spawn_log_tail(path: &str) -> String {
-    match std::fs::read_to_string(path) {
-        Ok(text) => {
-            let lines: Vec<&str> = text.lines().collect();
-            let start = lines.len().saturating_sub(25);
-            let tail = lines[start..].join(" | ");
-            if tail.trim().is_empty() {
-                "（platform-spawn.log 为空——进程可能未产生任何输出，请检查 exe 是否存在）".into()
-            } else {
-                tail
-            }
-        }
-        Err(_) => "（无 platform-spawn.log——启动命令本身可能未执行成功，检查 exe 是否存在）".into(),
-    }
-}
-
 /// 限深递归查找关键文件（只列目录条目、不读文件内容，代价可控）。
 /// 用于兼容旧版安装留下的版本子目录布局（nginx-1.28.0/nginx.exe、dist/index.html）。
 fn find_key_shallow(dir: &std::path::Path, key: &str, depth: u8) -> bool {
@@ -884,7 +866,7 @@ pub async fn service_action(
     // nginx：进程管理器启停（registry run_cmd = nginx.exe -p 前缀，
     // start_with_deps 自动带起依赖；stop 走 taskkill 进程树）。
     // 启动后复核运行态：nginx 因端口占用/配置错误秒退时，把
-    // {install_dir}/logs/platform-spawn.log 尾部直接带回给前端——
+    // 启动输出尾部（内存捕获/自身日志）直接带回给前端——
     // 用户点「启动」当场就能看到失败原因，而不是永远显示「已停止」。
     if req.target == "nginx" {
         if !matches!(req.action.as_str(), "start" | "stop") {
@@ -1058,12 +1040,11 @@ pub async fn service_action(
             ),
         );
         if req.action == "start" && !running {
-            // 进程秒退：把 spawn 日志尾部带回给前端（nginx bind 失败等原因就在这）
+            // 进程秒退：把启动输出尾部带回给前端（nginx bind 失败等原因就在这）
+            // ——stdout 内存捕获 / nginx 自身 error.log 兜底（platform-spawn.log 落盘已移除）
+            let dir2 = install_dir.clone();
             let tail = blocking(move || {
-                spawn_log_tail(&format!(
-                    "{}/logs/platform-spawn.log",
-                    install_dir.trim_end_matches('/')
-                ))
+                crate::ops::process::ProcManager::spawn_log_tail("nginx", &dir2, 25).join(" | ")
             })
             .await;
             crate::ops_events::record(
@@ -1078,10 +1059,7 @@ pub async fn service_action(
                 "ERROR",
                 "service_action",
                 "start_failed_detail",
-                &format!(
-                    "target=nginx platform-spawn.log 尾部：{tail} 耗时={:?}",
-                    t0.elapsed()
-                ),
+                &format!("target=nginx 启动输出尾部：{tail} 耗时={:?}", t0.elapsed()),
             );
             return Json(serde_json::json!({
                 "ok": false,
@@ -1250,10 +1228,14 @@ pub async fn service_action(
             ),
         );
         if req.action == "start" && !running {
-            // 进程秒退：把 spawn 日志尾部带回给前端（config.toml 缺失/端口占用就在这）
+            // 进程秒退：把启动输出尾部带回给前端（config.toml 缺失/端口占用就在这）
+            // ——stdout 内存捕获 / 自身 api.log 兜底（platform-spawn.log 落盘已移除）
             let dir = install_dir.trim_end_matches('/').to_string();
-            let tail =
-                blocking(move || spawn_log_tail(&format!("{dir}/logs/platform-spawn.log"))).await;
+            let tail = blocking(move || {
+                crate::ops::process::ProcManager::spawn_log_tail("edge-conductor", &dir, 25)
+                    .join(" | ")
+            })
+            .await;
             crate::ops_events::record(
                 "user",
                 "edge-conductor",
@@ -1584,13 +1566,7 @@ pub async fn service_action(
             } else {
                 let dir = registry_install_dir(&state, "dfy-backend");
                 let spawn_tail = blocking(move || {
-                    std::fs::read_to_string(format!("{dir}\\logs\\platform-spawn.log"))
-                        .map(|t| {
-                            let ls: Vec<String> = t.lines().map(String::from).collect();
-                            let start = ls.len().saturating_sub(5);
-                            ls[start..].to_vec()
-                        })
-                        .unwrap_or_default()
+                    crate::ops::process::ProcManager::spawn_log_tail("dfy-backend", &dir, 5)
                 })
                 .await;
                 if spawn_tail.is_empty() {
@@ -1640,7 +1616,7 @@ pub async fn service_action(
                         if ready {
                             "Spring Boot 已就绪"
                         } else {
-                            "仍未监听：进程可能已退出，查 watchdog/start_failed 或 platform-spawn.log"
+                            "仍未监听：进程可能已退出，查 watchdog/start_failed（输出尾部随日志带回）"
                         }
                     ),
                 );
@@ -1957,16 +1933,8 @@ pub async fn service_action(
                     let e = format!("SCM {verb} 发起成功但 {budget_secs}s 内未进入目标状态");
                     service_error_detail(&state, &req.target, &req.action, &e)
                 };
-                crate::ops_events::record(
-                    "user",
-                    &req.target,
-                    &req.action,
-                    false,
-                    &detail,
-                );
-                Json(
-                    serde_json::json!({ "ok": false, "error": detail }),
-                )
+                crate::ops_events::record("user", &req.target, &req.action, false, &detail);
+                Json(serde_json::json!({ "ok": false, "error": detail }))
             }
         }
         Err(e) => {

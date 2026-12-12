@@ -162,7 +162,8 @@ export default function RepairCenter({
     [onRepair, repairRunning],
   );
 
-  /** 启动 / 停止平台服务（MySQL80、Redis；net start/stop + UAC 确认），完成后即时重探；
+  /** 启动 / 停止平台服务（Windows 服务 SCM 直发通道；后端收敛轮询至状态真实
+   *  翻转才返回，期间按钮禁点+「启动中/停止中」），完成后即时重探；
    *  同时递增 eventRefresh 让「启停事件」时间轴重取（操作已留痕） */
   const onServiceAction = useCallback(
     async (target: string, action: "start" | "stop") => {

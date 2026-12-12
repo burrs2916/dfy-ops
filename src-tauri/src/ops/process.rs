@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// debug.log 里平台托管进程启停的结构化 scope
 pub const PROC_SCOPE: &str = "Proc";
@@ -48,6 +48,53 @@ pub struct ProcManager {
     /// 「exit=多少」——2026-11-02 实测 dfy-backend 启动秒退却查无死因，
     /// 根因就是退出码和子进程输出从未被带回。
     last_exit: Mutex<HashMap<String, i32>>,
+}
+
+/// 各服务 spawn 的 stdout/stderr 内存环形捕获（id → 末尾若干行）。
+/// 运行期零落盘：stdout 与服务自写的正式日志（dfy-server.log/api.log）
+/// 内容一模一样，整体落盘是纯磁盘冗余（2026-12-12 用户定案）；但进程
+/// 秒退时的输出是启动失败的第一现场——只保留末尾 SPAWN_TAIL_CAP 行。
+static SPAWN_TAILS: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+const SPAWN_TAIL_CAP: usize = 50;
+
+/// drain 线程把一行子进程输出追加进该 id 的环形缓冲（超上限挤掉最旧）。
+fn push_spawn_line(id: &str, raw: &str) {
+    let line = raw.trim_end();
+    if line.trim().is_empty() {
+        return;
+    }
+    let line = {
+        let c = line.chars().count();
+        if c > 200 {
+            let head: String = line.chars().take(200).collect();
+            format!("{head}…")
+        } else {
+            line.to_string()
+        }
+    };
+    let map = SPAWN_TAILS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut m) = map.lock() {
+        let ring = m.entry(id.to_string()).or_default();
+        if ring.len() >= SPAWN_TAIL_CAP {
+            ring.remove(0);
+        }
+        ring.push(line);
+    }
+}
+
+/// spawn 后起 drain 线程持续抽干 stdout/stderr（pipe 满没人读会阻塞子进程
+/// 的 println——必须持续读），只留末尾进内存环。管道关闭（进程退出）即结束。
+fn drain_spawn_output(id: String, stream: impl std::io::Read + Send + 'static) {
+    use std::io::BufRead as _;
+    let mut reader = std::io::BufReader::new(stream);
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        match reader.read_line(&mut buf) {
+            Ok(0) | Err(_) => return, // 管道关闭 / 读取失败：线程退出
+            Ok(_) => push_spawn_line(&id, &buf),
+        }
+    }
 }
 
 impl ProcManager {
@@ -113,13 +160,56 @@ impl ProcManager {
         self.last_exit.lock().unwrap().get(id).copied()
     }
 
-    /// 读取 `{install_dir}/logs/platform-spawn.log` 尾部至多 max_lines 行
-    /// （每行截断到 200 字符、去空行）。进程秒退的原因就在这个文件里——
-    /// 由看门狗重启 / 启动超时的日志直接带回，用户不用再翻文件。
-    pub fn spawn_log_tail(install_dir: &str, max_lines: usize) -> Vec<String> {
-        let path = std::path::Path::new(install_dir)
-            .join("logs")
-            .join("platform-spawn.log");
+    /// 服务启动 stdout 尾部（最多 max_lines 行，每行截 200 字符、去空行）。    ///
+    /// 数据源优先级：
+    /// 1. **内存环形捕获**——本次 spawn 的 stdout/stderr 末尾若干行（运行期
+    ///    零落盘）；进程秒退的原因（类版本不兼容/config.toml 缺失/端口被占）
+    ///    就在这几行里，由启动超时/看门狗日志直接带回。
+    /// 2. 服务自身日志兜底——`{install_dir}/logs/` 下最新修改的 .log
+    ///   （dfy-server.log / api.log / nginx error.log）。
+    ///
+    /// 历史：stdout 曾整体重定向到 logs/platform-spawn.log——与服务自写的
+    /// 正式日志内容一模一样，磁盘纯冗余（2026-12-12 用户定案：移除落盘，
+    /// 改内存捕获；janitor 仍清理旧版本残留的 platform-spawn.log）。
+    pub fn spawn_log_tail(id: &str, install_dir: &str, max_lines: usize) -> Vec<String> {
+        if let Some(map) = SPAWN_TAILS.get() {
+            let m = map.lock().unwrap();
+            if let Some(ring) = m.get(id) {
+                let start = ring.len().saturating_sub(max_lines);
+                let lines: Vec<String> = ring.iter().skip(start).cloned().collect();
+                if !lines.is_empty() {
+                    return lines;
+                }
+            }
+        }
+        // 内存环无内容（如进程从未产出 stdout）→ 服务自身日志兜底
+        let logs_dir = std::path::Path::new(install_dir).join("logs");
+        let Ok(rd) = std::fs::read_dir(&logs_dir) else {
+            return Vec::new();
+        };
+        let latest = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().map(|x| x == "log").unwrap_or(false)
+                    && p.file_name()
+                        .map(|n| n.to_string_lossy() != "platform-spawn.log")
+                        .unwrap_or(false)
+            })
+            .max_by_key(|p| {
+                p.metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .map(|t| {
+                        t.duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0)
+            });
+        let Some(path) = latest else {
+            return Vec::new();
+        };
         let Ok(text) = std::fs::read_to_string(&path) else {
             return Vec::new();
         };
@@ -145,9 +235,10 @@ impl ProcManager {
     /// `{java}` 占位符在此统一解析为预置 JRE（exe 同级 resource/jre）——
     /// 检测与启动同源，绿色交付免安装。
     ///
-    /// stdout/stderr 重定向到 `{install_dir}/logs/platform-spawn.log`（每次启动覆盖写）：
-    /// nginx 端口占用 / java 类找不到等「spawn 成功但进程秒退」的原因必须可见，
-    /// 否则修复中心点启动永远只能看到「已停止」而无从定位。
+    /// stdout/stderr 改为**内存环形捕获**（每服务保留末尾 50 行，见 SPAWN_TAILS）：
+    /// 整体重定向到 platform-spawn.log 与服务自写日志内容一模一样，磁盘纯冗余
+    ///（2026-12-12 用户定案）；秒退现场由内存环 + 服务日志兜底保留，
+    /// 经 [`ProcManager::spawn_log_tail`] 带回。
     /// 同时写入 debug.log（scope=Proc），运行态复核由调用方完成。
     pub fn start(&self, id: &str, install_dir: &str, run_cmd: &str) -> std::io::Result<()> {
         // 先用 is_running（内部 try_wait）复核：进程已死但句柄还挂在 map 里时
@@ -177,18 +268,20 @@ impl ProcManager {
             }
         }
         let resolved = resolve_java_placeholder(run_cmd);
-        let log_path = std::path::Path::new(install_dir)
-            .join("logs")
-            .join("platform-spawn.log");
-        let log_str = log_path.to_string_lossy().to_string();
+        // 新一次启动：清掉上一轮的内存捕获（只关心本次启动的输出）
+        if let Some(map) = SPAWN_TAILS.get() {
+            if let Ok(mut m) = map.lock() {
+                m.remove(id);
+            }
+        }
         crate::debug_log::entry(
             PROC_SCOPE,
             "INFO",
             "start",
             "spawn",
-            &format!("id={id} cwd={install_dir} cmd={resolved} spawn_log={log_str}"),
+            &format!("id={id} cwd={install_dir} cmd={resolved} stdout=内存捕获"),
         );
-        let child = match spawn_detached_logged(install_dir, &resolved, &log_str) {
+        let mut child = match spawn_detached_captured(install_dir, &resolved) {
             Ok(c) => c,
             Err(e) => {
                 // spawn 失败必须落日志：java 路径不存在/logs 目录不可写等原因
@@ -203,6 +296,21 @@ impl ProcManager {
                 return Err(e);
             }
         };
+        // drain 线程持续抽干管道（防 pipe 满阻塞子进程），输出进内存环
+        let id_for_out = id.to_string();
+        let id_for_err = id.to_string();
+        if let Some(out) = child.stdout.take() {
+            std::thread::Builder::new()
+                .name(format!("spawn-tail-out-{id}"))
+                .spawn(move || drain_spawn_output(id_for_out, out))
+                .ok();
+        }
+        if let Some(err) = child.stderr.take() {
+            std::thread::Builder::new()
+                .name(format!("spawn-tail-err-{id}"))
+                .spawn(move || drain_spawn_output(id_for_err, err))
+                .ok();
+        }
         crate::debug_log::entry(
             PROC_SCOPE,
             "INFO",
@@ -919,17 +1027,12 @@ fn spawn_detached(cwd: &str, cmd: &str) -> std::io::Result<Child> {
         .spawn()
 }
 
-/// 与 [`spawn_detached`] 相同，但 stdout+stderr 合并写入 `log_path`（覆盖写）。
-/// 用于平台托管服务的启动诊断：进程秒退时原因就在这个文件里。
-fn spawn_detached_logged(cwd: &str, cmd: &str, log_path: &str) -> std::io::Result<Child> {
-    if let Some(parent) = std::path::Path::new(log_path).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(log_path)?;
+/// 按平台选择解释器并以分离方式启动命令，stdout/stderr 走管道返回
+///（由调用方的 drain 线程抽干进内存环，见 [`drain_spawn_output`]）。
+/// Windows 上直接 CreateProcess（no-shell），隐藏控制台窗口。
+fn spawn_detached_captured(cwd: &str, cmd: &str) -> std::io::Result<Child> {
+    // logs 目录兜底创建（服务自身日志要写这里）
+    let _ = std::fs::create_dir_all(std::path::Path::new(cwd).join("logs"));
     let mut command = if cfg!(target_os = "windows") {
         // 去 shell 化：直接 CreateProcess（同 spawn_detached）
         #[cfg(target_os = "windows")]
@@ -961,8 +1064,8 @@ fn spawn_detached_logged(cwd: &str, cmd: &str, log_path: &str) -> std::io::Resul
     }
     command
         .stdin(Stdio::null())
-        .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
 }
 

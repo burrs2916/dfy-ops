@@ -104,7 +104,7 @@ fn wait_ready(
                     .last_exit_code(id)
                     .map(|c| c.to_string())
                     .unwrap_or_else(|| "未知".into());
-                let tail = ProcManager::spawn_log_tail(&def.install_dir, 40).join(" | ");
+                let tail = ProcManager::spawn_log_tail(id, &def.install_dir, 40).join(" | ");
                 crate::debug_log::entry(
                     crate::ops::process::PROC_SCOPE,
                     "ERROR",
@@ -113,11 +113,10 @@ fn wait_ready(
                     &format!("id={id} 等待 {:?} 后进程已退出 exit={code}，端口 {ports} 未监听；输出尾部：{tail}", start.elapsed()),
                 );
                 return Err(format!(
-                    "启动失败：进程已退出（exit={code}），端口 {ports} 未监听。进程输出尾部：{tail}（完整输出见 {}\\logs\\platform-spawn.log）",
-                    def.install_dir
+                    "启动失败：进程已退出（exit={code}），端口 {ports} 未监听。进程输出尾部：{tail}",
                 ));
             }
-            let tail = ProcManager::spawn_log_tail(&def.install_dir, 24).join(" | ");
+            let tail = ProcManager::spawn_log_tail(id, &def.install_dir, 24).join(" | ");
             crate::debug_log::entry(
                 crate::ops::process::PROC_SCOPE,
                 "ERROR",
