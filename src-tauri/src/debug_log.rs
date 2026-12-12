@@ -35,6 +35,59 @@ pub fn registered_paths() -> Vec<PathBuf> {
     PATHS.get().map(|p| p.as_ref().clone()).unwrap_or_default()
 }
 
+/// 单个 debug.log 路径的实时探测结果（诊断自检用）。
+pub struct PathProbe {
+    pub path: PathBuf,
+    pub exists: bool,
+    pub size: u64,
+    pub modified: u64,
+    pub write_ok: bool,
+    pub error: Option<String>,
+}
+
+/// 诊断自检：向所有已注册路径**实际写入一行**探测日志，并带回写入后的文件元数据。
+/// 「日志没在被记录」不再靠打开文件夹对着一个不增长的旧文件发呆——
+/// 设置页当场可见：路径、大小、最近写入时间、本次探测写入成败与原因。
+/// 探测行本身也是正常日志（[App] INFO phase=diagnostics）。
+pub fn probe_write() -> Vec<PathProbe> {
+    let msg = "[App] INFO phase=diagnostics evt=probe | 诊断自检：debug.log 实时写入探测";
+    PATHS
+        .get()
+        .map(|paths| {
+            paths
+                .iter()
+                .map(|path| {
+                    let (mut write_ok, mut error) = (true, None);
+                    if let Err(e) = write_line(path, msg) {
+                        write_ok = false;
+                        error = Some(e.to_string());
+                    }
+                    let (exists, size, modified) = match std::fs::metadata(path) {
+                        Ok(m) => (
+                            true,
+                            m.len(),
+                            m.modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0),
+                        ),
+                        Err(_) => (false, 0, 0),
+                    };
+                    PathProbe {
+                        path: path.clone(),
+                        exists,
+                        size,
+                        modified,
+                        write_ok,
+                        error,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// 读取 debug.log 尾部 n 行（取第一个读得到的已注册路径）。
 /// 供诊断快照回显——用户把快照贴给维护方时，最近的日志现场一起带上，
 /// 省一次打开文件的来回。未初始化/读不到时返回空（快照照常生成）。

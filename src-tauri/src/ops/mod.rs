@@ -9,6 +9,7 @@ pub mod env_report_store;
 pub mod environment;
 pub mod external_config;
 pub mod health;
+pub mod log_janitor;
 pub mod logs;
 pub mod mysql_credential;
 pub mod nginx_config;

@@ -426,15 +426,21 @@ pub async fn server_health(State(state): State<Arc<AppState>>) -> Json<serde_jso
 
 // ===== 应用诊断（debug.log 自证） =====
 
-/// 应用诊断：真实版本号 + debug.log 注册路径与存在性。
-/// 应用在「设置 → 关于」里自己报告日志写在哪、生成没有——用户不用再翻目录猜。
+/// 应用诊断：真实版本号 + debug.log 注册路径、元数据与**实时写入探测**。
+/// 应用在「设置 → 关于」里自己报告日志写在哪、多大、最近写入时间，
+/// 并当场写入一行探测日志验证链路通不通——「日志没在被记录」不用再猜：
+/// 写入失败的原因（权限/路径/磁盘）直接带回给前端。
 pub async fn diagnostics() -> Json<serde_json::Value> {
-    let logs: Vec<serde_json::Value> = crate::debug_log::registered_paths()
+    let logs: Vec<serde_json::Value> = crate::debug_log::probe_write()
         .iter()
         .map(|p| {
             serde_json::json!({
-                "path": p.display().to_string(),
-                "exists": p.exists(),
+                "path": p.path.display().to_string(),
+                "exists": p.exists,
+                "size": p.size,
+                "modified": p.modified,
+                "writeOk": p.write_ok,
+                "error": p.error,
             })
         })
         .collect();
@@ -995,61 +1001,10 @@ pub async fn log_cleanup_archives(
         .log_paths
         .clone();
     let keep_days = body.keep_days.unwrap_or(0);
-    let cutoff = (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0))
-    .saturating_sub(keep_days as u64 * 86400);
-    let result = blocking(move || {
-        let mut removed = 0u64;
-        let mut bytes = 0u64;
-        let mut errors: Vec<String> = Vec::new();
-        for lp in &log_paths {
-            let lpb = std::path::Path::new(lp);
-            if lpb.is_dir() {
-                continue; // 目录声明（edge-conductor）不做批量清理，避免误删范围过大
-            }
-            let (dir, name) = match (lpb.parent(), lpb.file_name()) {
-                (Some(d), Some(n)) => (d.to_path_buf(), n.to_string_lossy().to_string()),
-                _ => continue,
-            };
-            let prefix = format!("{name}.");
-            let rd = match std::fs::read_dir(&dir) {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
-            for e in rd.flatten() {
-                let ep = e.path();
-                if !ep.is_file() {
-                    continue;
-                }
-                let en = e.file_name().to_string_lossy().to_string();
-                if !en.starts_with(&prefix) || en.ends_with(".pid") {
-                    continue;
-                }
-                let size = std::fs::metadata(&ep).map(|m| m.len()).unwrap_or(0);
-                let mtime = std::fs::metadata(&ep)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                if keep_days > 0 && mtime >= cutoff {
-                    continue; // 保留期内，跳过
-                }
-                match std::fs::remove_file(&ep) {
-                    Ok(()) => {
-                        removed += 1;
-                        bytes += size;
-                    }
-                    Err(e) => errors.push(format!("{en}: {e}")),
-                }
-            }
-        }
-        (removed, bytes, errors)
-    })
-    .await;
-    let (removed, bytes, errors) = result;
+    // 清理核心与后台保洁线程共用（ops::log_janitor::cleanup_archives）：
+    // 手动清和自动清规则永远一致，不会各改各的
+    let (removed, bytes, errors) =
+        blocking(move || crate::ops::log_janitor::cleanup_archives(&log_paths, keep_days)).await;
     Ok(Json(serde_json::json!({
         "ok": errors.is_empty(),
         "removed": removed,

@@ -26,7 +26,14 @@ const mb = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 type DiagInfo = {
   ok: boolean;
   version: string;
-  log_paths: { path: string; exists: boolean; last_error?: string | null }[];
+  log_paths: {
+    path: string;
+    exists: boolean;
+    size: number;
+    modified: number;
+    writeOk: boolean;
+    error?: string | null;
+  }[];
 };
 
 export default function Settings() {
@@ -293,7 +300,7 @@ export default function Settings() {
               <Paper variant="outlined" sx={{ overflow: "hidden" }}>
                 <SettingRow
                   label="数据位置"
-                  description="检测记录、配置与诊断日志均保存在本机应用数据目录，不上传任何外部"
+                  description="检测记录、配置与诊断日志均保存在本机应用数据目录，不上传任何外部；服务日志自动保洁：归档/备份保留 14 天自动清理，主日志超 20MB 自动轮转留现场"
                 >
                   <Typography variant="body2" color="text.secondary">
                     随应用管理，无需手工维护
@@ -318,11 +325,34 @@ export default function Settings() {
                 <Divider />
                 <SettingRow
                   label="诊断日志（debug.log）"
-                  description="应用自动写入 exe 同级目录等位置的诊断文件，记录 MQTT 探测等链路轨迹"
+                  description="应用自动写入本机数据目录的诊断文件，记录安装、启停、MQTT 探测等链路轨迹；打开本页时后端会实时写入一行探测日志，写入链路通不通当场可见"
                 >
-                  <Button size="small" variant="outlined" onClick={openLogDir} disabled={!diag}>
-                    打开日志文件夹
-                  </Button>
+                  <Stack spacing={0.5} alignItems="flex-end">
+                    <Button size="small" variant="outlined" onClick={openLogDir} disabled={!diag}>
+                      打开日志文件夹
+                    </Button>
+                    {diag?.log_paths.map((p, i) => (
+                      <Typography
+                        key={i}
+                        variant="caption"
+                        sx={{
+                          fontFamily: MONO_STACK,
+                          textAlign: "right",
+                          maxWidth: 420,
+                          wordBreak: "break-all",
+                        }}
+                        color={p.writeOk ? "text.secondary" : "error"}
+                      >
+                        {p.writeOk
+                          ? `写入正常 · ${mb(p.size)} · ${
+                              p.modified
+                                ? new Date(p.modified * 1000).toLocaleString()
+                                : "从未写入"
+                            }`
+                          : `写入失败：${p.error ?? "未知原因"}`}
+                      </Typography>
+                    ))}
+                  </Stack>
                 </SettingRow>
                 <Divider />
                 <SettingRow label="运维 API 地址" description="内嵌 Axum 后端，仅监听本机回环地址，外部不可达">

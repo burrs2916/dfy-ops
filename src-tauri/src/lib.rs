@@ -269,6 +269,10 @@ pub fn run() {
             // （用户显式 stop 的会被抑制；重启间隔 30s 冷却防 crash-loop）。
             ops::watchdog::spawn(procs.clone(), state.registry.clone(), 15);
 
+            // 日志自动保洁：归档/备份 14 天自动清、主日志超 20MB 自动轮转留现场
+            //（启动 60s 后首轮，之后每 24h 一轮；动作与失败都写 debug.log）
+            ops::log_janitor::spawn(state.registry.clone());
+
             std::thread::spawn(move || {
                 let rt = match tokio::runtime::Runtime::new() {
                     Ok(rt) => rt,

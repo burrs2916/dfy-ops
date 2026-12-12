@@ -78,7 +78,14 @@ export const api = {
     request<{
       ok: boolean;
       version: string;
-      log_paths: { path: string; exists: boolean }[];
+      log_paths: {
+        path: string;
+        exists: boolean;
+        size: number;
+        modified: number;
+        writeOk: boolean;
+        error?: string | null;
+      }[];
     }>("/api/diagnostics"),
   openLogDir: () =>
     request<{ ok: boolean; dir?: string; error?: string }>(
