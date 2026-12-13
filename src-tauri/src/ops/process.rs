@@ -160,13 +160,14 @@ impl ProcManager {
         self.last_exit.lock().unwrap().get(id).copied()
     }
 
-    /// 服务启动 stdout 尾部（最多 max_lines 行，每行截 200 字符、去空行）。    ///
+    /// 服务启动 stdout 尾部（最多 max_lines 行，每行截 200 字符、去空行）。
+    ///
     /// 数据源优先级：
     /// 1. **内存环形捕获**——本次 spawn 的 stdout/stderr 末尾若干行（运行期
     ///    零落盘）；进程秒退的原因（类版本不兼容/config.toml 缺失/端口被占）
     ///    就在这几行里，由启动超时/看门狗日志直接带回。
     /// 2. 服务自身日志兜底——`{install_dir}/logs/` 下最新修改的 .log
-    ///   （dfy-server.log / api.log / nginx error.log）。
+    ///    （dfy-server.log / api.log / nginx error.log）。
     ///
     /// 历史：stdout 曾整体重定向到 logs/platform-spawn.log——与服务自写的
     /// 正式日志内容一模一样，磁盘纯冗余（2026-12-12 用户定案：移除落盘，
