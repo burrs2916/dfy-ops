@@ -789,19 +789,70 @@ fn force_stop_nginx() {}
 #[cfg(target_os = "windows")]
 fn mysql_error_log_tail(state: &AppState) -> String {
     use std::io::{Read, Seek, SeekFrom};
-    let data = std::path::Path::new(&registry_install_dir(state, "mysql")).join("data");
-    // data 目录下最新的 *.err（MySQL 8 以主机名命名，按修改时间取最新）
-    let mut errs: Vec<std::path::PathBuf> = std::fs::read_dir(&data)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .map(|x| x.eq_ignore_ascii_case("err"))
-                .unwrap_or(false)
-        })
-        .collect();
+    let install = registry_install_dir(state, "mysql");
+    let mut data_dirs: Vec<std::path::PathBuf> = Vec::new();
+    let base = std::path::Path::new(&install).to_path_buf();
+    if !install.is_empty() {
+        data_dirs.push(base.join("data"));
+        // datadir 兜底：my.ini 里的 datadir= 可能指到别处（自定义安装/迁移）
+        if let Ok(ini) = std::fs::read_to_string(base.join("my.ini")) {
+            for line in ini.lines() {
+                let t = line.trim();
+                let Some(v) = t
+                    .strip_prefix("datadir=")
+                    .or_else(|| t.strip_prefix("datadir = "))
+                    .or_else(|| t.strip_prefix("datadir ="))
+                else {
+                    continue;
+                };
+                let v = v.trim().trim_matches('"').trim_matches('\'');
+                if v.is_empty() {
+                    continue;
+                }
+                let p = std::path::PathBuf::from(v);
+                // 相对路径按安装根解释
+                data_dirs.push(if p.is_absolute() { p } else { base.join(p) });
+            }
+        }
+    }
+    // 最后兜底：安装根下两层内搜 *.err（数据目录命名无法穷举）
+    if !install.is_empty() {
+        if let Ok(rd) = std::fs::read_dir(&base) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if let Ok(sub) = std::fs::read_dir(&p) {
+                        for f in sub.flatten() {
+                            let fp = f.path();
+                            if fp
+                                .extension()
+                                .map(|x| x.eq_ignore_ascii_case("err"))
+                                .unwrap_or(false)
+                            {
+                                data_dirs.push(fp.parent().unwrap_or(&p).to_path_buf());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 收集所有候选目录下最新的 *.err（去重）
+    let mut errs: Vec<std::path::PathBuf> = Vec::new();
+    for d in data_dirs {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension()
+                    .map(|x| x.eq_ignore_ascii_case("err"))
+                    .unwrap_or(false)
+                    && !errs.contains(&p)
+                {
+                    errs.push(p);
+                }
+            }
+        }
+    }
     errs.sort_by_key(|p| {
         std::fs::metadata(p)
             .and_then(|m| m.modified())
@@ -809,6 +860,22 @@ fn mysql_error_log_tail(state: &AppState) -> String {
     });
     let Some(path) = errs.pop() else {
         return String::new();
+    };
+    // 新鲜度：err 最后写入时间距现在的分钟数——远早于本次启动说明
+    // mysqld 连错误日志都没来得及写（启动命令本身有问题），避免误读旧日志
+    let age_note = match std::fs::metadata(&path).and_then(|m| m.modified()) {
+        Ok(t) => {
+            let age_min = t.elapsed().map(|d| d.as_secs() / 60).unwrap_or(u64::MAX);
+            if age_min > 10 {
+                format!(
+                    "（日志最后写入于 {} 分钟前——若早于本次启动，mysqld 未写出新错误）",
+                    age_min
+                )
+            } else {
+                String::new()
+            }
+        }
+        Err(_) => String::new(),
     };
     // 从尾部读 8KB（error log 可很大），跳过被截断的首行，取最后 12 行
     let Ok(mut f) = std::fs::File::open(&path) else {
@@ -830,7 +897,12 @@ fn mysql_error_log_tail(state: &AppState) -> String {
     if body.lines().count() > 12 {
         out.insert(0, "……（更早日志已省略）");
     }
-    out.join("\n")
+    let joined = out.join("\n");
+    if age_note.is_empty() {
+        joined
+    } else {
+        format!("{age_note}\n{joined}")
+    }
 }
 
 /// MySQL 启动失败时把 error log 尾部附到错误详情（其余服务原样返回）。
@@ -848,10 +920,29 @@ pub(crate) fn service_error_detail(
     #[cfg(target_os = "windows")]
     {
         if target == "mysql" && action == "start" {
+            // 诊断三件套：SCM 事件日志（Windows 侧第一现场）→ data/*.err 尾部
+            // → 原始错误。任何一段缺省自动降级，绝不因为某段读不到而整体为空。
+            let mut sections = format!("诊断（{}）", chrono_like_now());
+            let svc = crate::ops::env_repair::service_spec(target)
+                .map(|(s, _)| s)
+                .unwrap_or_default();
+            let ev = crate::win_api::service_event_log_recent(svc, 3);
+            if !ev.is_empty() {
+                sections.push_str("\n—— Windows 系统事件（SCM 服务失败记录，最新在前）——\n");
+                sections.push_str(&ev.join("\n"));
+            } else {
+                sections.push_str(
+                    "\n—— Windows 系统事件：无相关记录（服务可能启动前就失败，或事件日志不可读）",
+                );
+            }
             let tail = mysql_error_log_tail(state);
             if !tail.is_empty() {
-                return format!("{err}\n—— MySQL 错误日志（data/*.err 尾部）——\n{tail}");
+                sections.push_str("\n—— MySQL 错误日志（data/*.err 尾部）——\n");
+                sections.push_str(&tail);
+            } else {
+                sections.push_str("\n—— MySQL 错误日志：未找到 *.err（mysqld 可能未写出任何日志即退出，或 data 目录不在预期位置）");
             }
+            return format!("{err}\n{sections}");
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -859,6 +950,12 @@ pub(crate) fn service_error_detail(
         let _ = (state, target, action);
     }
     err.to_string()
+}
+
+/// 诊断段落头的现场时间（本地时区）。
+#[cfg(target_os = "windows")]
+fn chrono_like_now() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 pub async fn service_action(
@@ -1888,9 +1985,21 @@ pub async fn service_action(
             let svc2 = svc.clone();
             let want_running = verb == "start";
             let outcome: SvcPollOutcome = blocking(move || {
+                let mut prev: Option<(u32, u32)> = None;
                 for _ in 0..budget_secs * 2 {
                     if let Some((st, code)) = crate::win_api::service_status(&svc2) {
                         // SERVICE_STOPPED=1 SERVICE_RUNNING=4
+                        // 状态变化留痕：过渡态耗时、提前退出第一时间有据可查
+                        if prev != Some((st, code)) {
+                            crate::debug_log::entry(
+                                crate::ops::process::PROC_SCOPE,
+                                "INFO",
+                                "service_action",
+                                "poll_state",
+                                &format!("服务={svc2} STATE={st} exit={code}"),
+                            );
+                            prev = Some((st, code));
+                        }
                         if st == 4 {
                             return Ok((true, Some((st, code))));
                         }
