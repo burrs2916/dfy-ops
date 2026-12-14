@@ -142,6 +142,15 @@ fn to_status(
 ) -> ServiceStatus {
     // 受管 = 平台从安装目录拉起过，安装维度不适用；外部检测才判「装没装」；
     // 纯远程服务（remoteOnly）跳过本机进程/端口检测，检测 = 托管端点 TCP 可达。
+    // mysql 平台托管双口径（2026-12-14 用户实证「启动成功但状态不翻转」）：
+    // 应用重启后 ProcManager 句柄表清空，存活中的 mysqld（上一会话 spawn /
+    // 看门狗拉起）会被误判「已停止」——运行态 = 平台句柄 **或** mysqld 实测
+    // 存活（进程映像/3306），状态与真实世界对齐。
+    let managed = if def.id == "mysql" {
+        managed || crate::ops::mysql_hosting::mysqld_running()
+    } else {
+        managed
+    };
     let (run_state, ports, healthy, installed) = if let Some((host, port)) = remote {
         let ok = health::check_tcp(host, *port, PROBE_TIMEOUT_MS);
         (
