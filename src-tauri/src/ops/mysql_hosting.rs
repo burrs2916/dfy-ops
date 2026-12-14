@@ -120,42 +120,6 @@ pub fn data_dirs(install_dir: &str) -> Vec<String> {
     out
 }
 
-/// 从 Windows 服务注册脱钩（幂等）：服务存在则停旧 + 删注册。
-/// 平台托管后 SCM 对 mysqld 没有任何管辖权——删干净，避免 Windows 服务
-/// 恢复策略在强杀后把 mysqld 拉回来（线上实证过「停了又活」）。
-pub fn detach_windows_service() {
-    #[cfg(target_os = "windows")]
-    {
-        if !crate::ops::env_repair::service_exists(LEGACY_SERVICE) {
-            return;
-        }
-        crate::debug_log::entry(
-            crate::ops::process::PROC_SCOPE,
-            "INFO",
-            "mysql_hosting",
-            "detach",
-            "检测到历史 Windows 服务注册 MySQL80：停旧 + 删注册（平台托管接管）",
-        );
-        let _ = crate::win_api::service_stop(LEGACY_SERVICE);
-        for _ in 0..40 {
-            if !crate::ops::env_repair::service_running(LEGACY_SERVICE) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        let _ = crate::win_api::service_delete(LEGACY_SERVICE);
-        crate::debug_log::entry(
-            crate::ops::process::PROC_SCOPE,
-            "INFO",
-            "mysql_hosting",
-            "detached",
-            "MySQL80 服务注册已删除——mysqld 从此只由平台进程管理器管辖",
-        );
-    }
-    #[cfg(not(target_os = "windows"))]
-    {}
-}
-
 /// 平台内置 mysql 安装根（registry builtin 同值；DFY_OPS_SERVICES 覆盖场景
 /// 不经此占位符链，直接用 def.run_cmd 原文）。
 pub const DEFAULT_INSTALL_DIR: &str = "C:/services/mysql";
@@ -207,7 +171,9 @@ pub fn start_sync(
             install = def.install_dir
         ));
     };
-    detach_windows_service();
+    // 注意：这里绝不做 SCM 脱钩（停服务+删注册）——2026-12-14 用户实证事故：
+    // 重启链上 detach 让用户看到「点重启把 MySQL 卸载了」。SCM 脱钩只属于
+    // 安装接管（register_and_start），启停/重启一律不碰 Windows 服务注册。
     let results = crate::ops::orchestrator::start_with_deps(procs, defs, "mysql");
     match results.iter().find(|r| !r.ok) {
         Some(r) => Err(r
@@ -229,10 +195,9 @@ pub fn stop_sync(
     procs: &crate::ops::process::ProcManager,
 ) -> Result<bool, String> {
     let running_before = mysqld_running();
-    // 1. 历史 SCM 注册：停旧（优雅）+ 删注册——脱钩是幂等维护动作
-    detach_windows_service();
+    // 绝不在停止链上做 SCM 脱钩（停服务+删注册）——「重启/停止=卸载」的观感
+    // 事故（2026-12-14 用户实证）。SCM 脱钩只属于安装接管（register_and_start）。
     if !mysqld_running() {
-        // detach 的 SCM stop 可能刚停掉旧实例；此前就没跑则如实返回
         return Ok(running_before);
     }
     // 2. 优雅停止：安装目录 mysqladmin + 平台托管凭据

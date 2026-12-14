@@ -431,6 +431,7 @@ pub async fn start_env_repair(
                 "java",
                 f.path,
                 crate::ops::env_repair::JDK_MANAGED_HOME.to_string(),
+                state.config_dir.to_string_lossy().to_string(),
                 state.env_cache.clone(),
                 state.repair.clone(),
                 state.procs.clone(),

@@ -327,16 +327,32 @@ fn relocate_home_contents(install_dir: &str, home: &str) -> Result<(), String> {
         .flatten()
     {
         let target = root.join(item.file_name());
+        // 覆盖语义 = 旧目标改名备份后新内容上位。绝不用 remove_dir_all 删除：
+        // 2026-12-14 用户实证事故——旧目标可能是数据目录（mysql data），删除即
+        // 丢库；被占用时 rename 失败也应干净中止而非销毁。备份残留 .bak-* 由
+        // 用户自行处置，数据安全永远优先于目录整洁。
+        if target.exists() {
+            let bak = root.join(format!(
+                ".bak-{}-{}",
+                item.file_name().to_string_lossy(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            ));
+            std::fs::rename(&target, &bak).map_err(|e| format!(
+                "覆盖 {} 前备份旧目标失败（可能被运行中的程序占用）：{e}——已中止搬移，未删除任何内容",
+                target.display()
+            ))?;
+            crate::debug_log::entry(
+                crate::debug_log::APP_SCOPE,
+                "INFO",
+                "install",
+                "relocate_backup",
+                &format!("覆盖搬移：旧目标备份为 {}", bak.display()),
+            );
+        }
         std::fs::rename(item.path(), &target)
-            .or_else(|_| {
-                // rename 跨盘符或目标已存在时：先删目标再 rename（与 flatten 同语义）
-                let _ = if target.is_dir() {
-                    std::fs::remove_dir_all(&target)
-                } else {
-                    std::fs::remove_file(&target)
-                };
-                std::fs::rename(item.path(), &target)
-            })
             .map_err(|e| format!("移动 {} 失败：{e}", item.path().display()))?;
     }
     std::fs::remove_dir_all(home).ok();
@@ -659,10 +675,12 @@ pub fn normalize_gateway_console_block(text: &str) -> String {
 /// 流水线：解压定位 → 配置 → （服务注册）→ 验证。
 /// install_dir 取服务注册表该服务的 installDir（如 C:/services/mysql），java 固定 JDK_MANAGED_HOME。
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 pub fn start_zip_install(
     target: &'static str,
     zip_path: String,
     install_dir: String,
+    config_dir: String,
     env_cache: EnvCache,
     state: Arc<RepairState>,
     procs: Arc<crate::ops::process::ProcManager>,
@@ -698,6 +716,7 @@ pub fn start_zip_install(
             target,
             zip_path,
             install_dir,
+            config_dir,
             env_cache,
             procs,
             registry,
@@ -709,10 +728,12 @@ pub fn start_zip_install(
 
 /// 非 Windows：dev 机不提供免安装版管线（交付平台是 Windows）。
 #[cfg(not(target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
 pub fn start_zip_install(
     target: &'static str,
     _zip_path: String,
     _install_dir: String,
+    _config_dir: String,
     _env_cache: EnvCache,
     _state: Arc<RepairState>,
     _procs: Arc<crate::ops::process::ProcManager>,
@@ -2213,11 +2234,13 @@ fn register_and_start(target: &str, home: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 async fn run_zip_install(
     state: Arc<RepairState>,
     target: &'static str,
     zip_path: String,
     install_dir: String,
+    config_dir: String,
     env_cache: EnvCache,
     procs: Arc<crate::ops::process::ProcManager>,
     registry: Vec<crate::ops::registry::ServiceDef>,
@@ -2252,6 +2275,48 @@ async fn run_zip_install(
             "reinstall_check",
             &format!("target={target} 覆盖安装 安装目录={install_dir} 运行中={busy}"),
         );
+    }
+
+    // ===== mysql 数据安全闸门（2026-12-14 用户实证事故）：mysqld 在跑就先停干净
+    // 再解压/拍平——数据文件被锁会让搬移失败；绝不带着运行中的 mysqld 搬数据。
+    // 停不干净直接中止重装（数据分毫不动），不允许侥幸。 =====
+    if target == "mysql" && crate::ops::mysql_hosting::mysqld_running() {
+        state.log("检测到 mysqld 正在运行——重装前先优雅停止（数据保护：避免文件占用导致搬移失败）");
+        let dir_for_stop = install_dir.clone();
+        let cred = crate::ops::mysql_credential::load(std::path::Path::new(&config_dir));
+        let procs_for_stop = procs.clone();
+        let stopped = tokio::task::spawn_blocking(move || {
+            crate::ops::mysql_hosting::stop_sync(&dir_for_stop, &cred, &procs_for_stop)
+        })
+        .await;
+        match stopped {
+            Ok(Ok(_)) => {
+                state.log("mysqld 已停止（优雅停止优先，兜底强杀）");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            Ok(Err(e)) => {
+                finish(
+                    state,
+                    env_cache,
+                    false,
+                    format!(
+                        "停止运行中的 mysqld 失败：{e}——为保护数据已中止重装，请手动停止后重试"
+                    ),
+                )
+                .await;
+                return;
+            }
+            Err(e) => {
+                finish(
+                    state,
+                    env_cache,
+                    false,
+                    format!("停止任务异常：{e}——已中止重装"),
+                )
+                .await;
+                return;
+            }
+        }
     }
 
     // nginx 重装的用户配置保护：必须在解压之前读进内存——zip 若为平铺结构

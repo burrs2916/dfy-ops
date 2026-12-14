@@ -161,6 +161,7 @@ pub async fn start_generic_repair(
             target,
             zip.clone().unwrap().path,
             install_dir,
+            state.config_dir.to_string_lossy().to_string(),
             state.env_cache.clone(),
             state.repair.clone(),
             state.procs.clone(),
