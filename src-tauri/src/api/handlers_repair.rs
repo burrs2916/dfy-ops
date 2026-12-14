@@ -835,6 +835,10 @@ fn mysql_error_log_tail(state: &AppState) -> String {
 
 /// MySQL 启动失败时把 error log 尾部附到错误详情（其余服务原样返回）。
 /// pub(crate)：服务总览的 MySQL SCM 重启通道（handlers.rs）复用同一诊断出口。
+/// 状态感知轮询结果：Ok((是否达成目标态, Some(SCM (STATE, 退出码))))；
+/// Err(超时退出——携带超时时刻的最后一次状态查询，None=查询不可用)。
+type SvcPollOutcome = Result<(bool, Option<(u32, u32)>), Option<(u32, u32)>>;
+
 pub(crate) fn service_error_detail(
     state: &AppState,
     target: &str,
@@ -1877,33 +1881,54 @@ pub async fn service_action(
             // SCM start/stop 是异步发起：STATE 翻转需要时间（mysqld 冷启动/InnoDB
             // 崩溃恢复可达数十秒）。单次立即复核必然误报——线上日志实证：271ms
             // 复核「已停止」判失败（service_state_mismatch），随后服务其实正常
-            // 起来了。改为收敛轮询至目标状态：mysql 预算 30s（崩溃恢复慢），其余 10s。
-            let budget_secs = if req.target == "mysql" { 30 } else { 10 };
+            // 起来了。状态感知轮询：RUNNING/STOPPED 即终态；START_PENDING 继续
+            // 等（2026-12-14 线上实证：30s 固定预算把「还在恢复」误判为失败）；
+            // start 场景提前 STOPPED = 进程已退，立即失败并带 SCM 退出码。
+            let budget_secs = if req.target == "mysql" { 120 } else { 20 };
             let svc2 = svc.clone();
             let want_running = verb == "start";
-            let running = blocking(move || {
+            let outcome: SvcPollOutcome = blocking(move || {
                 for _ in 0..budget_secs * 2 {
-                    if crate::ops::env_repair::service_running(&svc2) == want_running {
-                        return want_running;
+                    if let Some((st, code)) = crate::win_api::service_status(&svc2) {
+                        // SERVICE_STOPPED=1 SERVICE_RUNNING=4
+                        if st == 4 {
+                            return Ok((true, Some((st, code))));
+                        }
+                        if st == 1 {
+                            return Ok((false, Some((st, code))));
+                        }
+                        // 2/3/5 = START_PENDING/STOP_PENDING/其它过渡态：继续等
+                    } else if crate::ops::env_repair::service_running(&svc2) == want_running {
+                        return Ok((want_running, None));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(500));
                 }
-                crate::ops::env_repair::service_running(&svc2)
+                Err(crate::win_api::service_status(&svc2))
             })
             .await;
+            let running = matches!(&outcome, Ok((r, _)) if *r == want_running);
+            let poll_verdict = match &outcome {
+                Ok((r, _)) => {
+                    if *r {
+                        "运行中".to_string()
+                    } else {
+                        "已停止".to_string()
+                    }
+                }
+                Err(Some((st, code))) => format!("超时(STATE={st} exit={code})"),
+                Err(None) => "超时(状态未知)".to_string(),
+            };
             crate::debug_log::entry(
                 crate::ops::process::PROC_SCOPE,
                 "INFO",
                 "service_action",
                 "service_done",
                 &format!(
-                    "target={} SCM {verb} 发起成功，轮询复核 {}，耗时={:?}",
+                    "target={} SCM {verb} 发起成功，状态感知轮询 {poll_verdict}，耗时={:?}",
                     req.target,
-                    if running { "运行中" } else { "已停止" },
                     t0.elapsed()
                 ),
             );
-            // 轮询超时仍未达目标：STATE 过渡失败或服务异常——给出明确原因
             if running == (verb == "start") {
                 state.repair.log(format!("{label} 完成"));
                 crate::ops_events::record(
@@ -1920,19 +1945,41 @@ pub async fn service_action(
                     serde_json::json!({ "ok": true, "running": running, "message": format!("{label}成功") }),
                 )
             } else {
+                // 失败详情：start 提前 STOPPED 带退出码（1067=进程意外终止）；
+                // mysql 再附 data/*.err 尾部；START_PENDING 超时说明还在恢复中。
+                let base = match &outcome {
+                    Ok((false, Some((_, code)))) if verb == "start" => format!(
+                        "启动失败：服务进程已退出（SCM 退出码 {code}{}）",
+                        if *code == 1067 {
+                            "，进程意外终止——常见原因：数据文件损坏/端口占用/配置错误"
+                        } else {
+                            ""
+                        }
+                    ),
+                    Ok((false, Some((_, code)))) => format!(
+                        "停止失败：服务仍在运行（SCM 退出码 {code}）"
+                    ),
+                    Ok((true, Some(_))) if verb == "stop" => {
+                        "停止失败：服务仍在运行".to_string()
+                    }
+                    Err(Some((st, _))) => format!(
+                        "{verb_label}发起成功但 {budget_secs}s 后仍处于过渡态（STATE={st}），未达目标状态",
+                        verb_label = if verb == "start" { "启动" } else { "停止" }
+                    ),
+                    Err(None) => format!(
+                        "{verb_label}发起成功但 {budget_secs}s 内未进入目标状态（状态查询不可用）",
+                        verb_label = if verb == "start" { "启动" } else { "停止" }
+                    ),
+                    _ => format!("SCM {verb} 发起成功但 {budget_secs}s 内未进入目标状态"),
+                };
                 crate::debug_log::entry(
                     crate::ops::process::PROC_SCOPE,
                     "WARN",
                     "service_action",
                     "service_state_mismatch",
-                    &format!("target={} SCM {verb} 发起成功但 {}s 内未达目标状态（当前{}），服务可能异常",
-                        req.target, budget_secs, if running { "运行中" } else { "已停止" }),
+                    &format!("target={} {}，耗时={:?}", req.target, base, t0.elapsed()),
                 );
-                // mysql 启动超时：附 data/*.err 尾部（崩溃恢复失败的第一现场）
-                let detail = {
-                    let e = format!("SCM {verb} 发起成功但 {budget_secs}s 内未进入目标状态");
-                    service_error_detail(&state, &req.target, &req.action, &e)
-                };
+                let detail = service_error_detail(&state, &req.target, &req.action, &base);
                 crate::ops_events::record("user", &req.target, &req.action, false, &detail);
                 Json(serde_json::json!({ "ok": false, "error": detail }))
             }

@@ -95,6 +95,11 @@ pub fn service_stop(name: &str) -> Result<(), String> {
     imp::service_stop(name)
 }
 
+/// 查询服务 (dwCurrentState, dwWin32ExitCode)。仅 Windows；非 Windows 返回 None。
+pub fn service_status(name: &str) -> Option<(u32, u32)> {
+    imp::service_status(name)
+}
+
 /// 用系统默认处理器打开 URL/文件（ShellExecuteExW verb=open，等价双击）。
 pub fn open_url(target: &str) -> Result<(), String> {
     imp::open_url(target)
@@ -344,6 +349,23 @@ mod imp {
         }
     }
 
+    /// 查询服务当前状态：Some((dwCurrentState, dwWin32ExitCode))。
+    /// START_PENDING(4)/STOP_PENDING(5) 说明操作仍在过渡（InnoDB 恢复可达数分钟）；
+    /// STOPPED(1) + exit 1067 = 进程意外终止（数据文件损坏/端口占用/配置错误）。
+    pub fn service_status(name: &str) -> Option<(u32, u32)> {
+        use windows_sys::Win32::System::Services::{QueryServiceStatus, SERVICE_STATUS};
+        unsafe {
+            let svc = open_service(name, SERVICE_QUERY_STATUS)?;
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            let ok = QueryServiceStatus(svc, &mut status);
+            CloseServiceHandle(svc);
+            if ok == 0 {
+                return None;
+            }
+            Some((status.dwCurrentState, status.dwWin32ExitCode))
+        }
+    }
+
     pub fn service_stop(name: &str) -> Result<(), String> {
         use windows_sys::Win32::System::Services::{
             ControlService, SERVICE_CONTROL_STOP, SERVICE_STOP,
@@ -417,6 +439,9 @@ mod imp {
     }
     pub fn service_start(_name: &str) -> Result<(), String> {
         Err("服务管理仅支持 Windows 目标机".into())
+    }
+    pub fn service_status(_name: &str) -> Option<(u32, u32)> {
+        None
     }
     pub fn service_stop(_name: &str) -> Result<(), String> {
         Err("服务管理仅支持 Windows 目标机".into())

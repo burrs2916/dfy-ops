@@ -58,6 +58,9 @@ export default function OpsEventTimeline({
   const [page, setPage] = useState(0);
   /** 清空按钮二段确认：第一次点进入待确认态，再点才真清空 */
   const [clearArmed, setClearArmed] = useState(false);
+  /** 展开中的事件 id：失败详情（MySQL err 日志尾部等）超 90 字符被折叠，
+   *  点击展开看全文（等宽字体保留换行，便于读日志） */
+  const [expanded, setExpanded] = useState<string | null>(null);
   /** 全局事件信号：安装/卸载任务结束时 store 递增，时间轴立即重取（事件不漏看） */
   const eventBump = useOpsStore((s) => s.eventBump);
 
@@ -171,9 +174,13 @@ export default function OpsEventTimeline({
           {/* 事件条目：状态色左轨（成功品牌蓝 / 失败红）+ hover 浅底，
               从纯文本行变成可扫读的事件流 */}
           <Stack spacing={0.5}>
-            {shown.map((e) => (
+            {shown.map((e) => {
+              const ekey = e.id || `${e.ts}-${e.detail.slice(0, 12)}`;
+              const isLong = e.detail.length > 90;
+              const isOpen = expanded === ekey;
+              return (
               <Stack
-                key={e.id || `${e.ts}-${e.detail.slice(0, 12)}`}
+                key={ekey}
                 direction="row"
                 spacing={1}
                 alignItems="baseline"
@@ -210,10 +217,18 @@ export default function OpsEventTimeline({
                 </Typography>
                 <Typography
                   variant="body2"
-                  sx={{ wordBreak: "break-all", minWidth: 0, flex: 1 }}
-                  title={e.detail}
+                  onClick={() => isLong && setExpanded(isOpen ? null : ekey)}
+                  sx={{
+                    wordBreak: "break-all",
+                    minWidth: 0,
+                    flex: 1,
+                    cursor: isLong ? "pointer" : "default",
+                    ...(isOpen
+                      ? { whiteSpace: "pre-wrap", fontFamily: MONO_STACK, fontSize: 12 }
+                      : {}),
+                  }}
                 >
-                  {e.detail.length > 90 ? `${e.detail.slice(0, 90)}…` : e.detail}
+                  {isOpen ? e.detail : isLong ? `${e.detail.slice(0, 90)}…（点击展开）` : e.detail}
                 </Typography>
                 {e.id && (
                   <Tooltip title="删除这条事件">
@@ -227,7 +242,8 @@ export default function OpsEventTimeline({
                   </Tooltip>
                 )}
               </Stack>
-            ))}
+              );
+            })}
           </Stack>
           {pageCount > 1 && (
             <Stack direction="row" alignItems="center" spacing={0.5} sx={{ mt: 1 }}>
