@@ -777,15 +777,56 @@ fn nginx_signal_stop(install_dir: &str) {}
 #[cfg(not(target_os = "windows"))]
 fn force_stop_nginx() {}
 
-/// POST /api/env/repair/service —— 启动 / 停止平台注册的第三方服务。
-/// 分两类：
-/// - mysql/redis/java：Windows 服务，SCM API 直发（应用整体管理员，无提权脚本）
-/// - nginx：**不注册 Windows 服务**，由平台进程管理器托管——直接复用
-///   orchestrator::start_with_deps / procs.stop（与服务运维面板同一套逻辑），
-///   修复中心卡片上的启停按钮点了就能用，而不是甩一句「去别的面板」。
-// MySQL 启动失败时抓 error log 尾部：非正常关机（OS 宕机/断电）后的真实
-// 原因（InnoDB 崩溃恢复失败、1067 的具体报错）都在 data/*.err 里，
-// 不带出来用户永远只能看到「启动失败」四个字。
+/// 从 my.ini 解析 datadir= 行（相对路径按 base 解释），追加进 out。
+#[cfg(target_os = "windows")]
+fn push_datadirs_from_ini(
+    path: &str,
+    base: Option<&std::path::Path>,
+    out: &mut Vec<std::path::PathBuf>,
+) {
+    let Ok(ini) = std::fs::read_to_string(path) else {
+        return;
+    };
+    for line in ini.lines() {
+        let t = line.trim();
+        let Some(v) = t
+            .strip_prefix("datadir=")
+            .or_else(|| t.strip_prefix("datadir = "))
+            .or_else(|| t.strip_prefix("datadir ="))
+        else {
+            continue;
+        };
+        let v = v.trim().trim_matches('"').trim_matches('\'');
+        if v.is_empty() {
+            continue;
+        }
+        let p = std::path::PathBuf::from(v);
+        out.push(match (p.is_absolute(), base) {
+            (true, _) => p,
+            (false, Some(b)) => b.join(p),
+            (false, None) => p,
+        });
+    }
+}
+
+/// 从 SCM BinPath 解析 --defaults-file= 参数值（带引号/空格路径均支持）。
+#[cfg(target_os = "windows")]
+fn binpath_defaults_file(bin: &str) -> Option<String> {
+    let key = "--defaults-file=";
+    let i = bin.to_lowercase().find(key)?;
+    let rest = bin[i + key.len()..].trim_start();
+    if let Some(stripped) = rest.strip_prefix('"') {
+        let end = stripped.find('"')?;
+        Some(stripped[..end].to_string())
+    } else {
+        let end = rest.find(" --").unwrap_or(rest.len());
+        Some(rest[..end].trim().to_string())
+    }
+}
+
+/// MySQL 启动失败时抓 error log 尾部：候选目录优先级
+/// registry data → registry my.ini datadir → SCM BinPath --defaults-file 的
+/// datadir（权威）→ 安装根两层内 *.err 搜索。
 #[cfg(target_os = "windows")]
 fn mysql_error_log_tail(state: &AppState) -> String {
     use std::io::{Read, Seek, SeekFrom};
@@ -794,25 +835,25 @@ fn mysql_error_log_tail(state: &AppState) -> String {
     let base = std::path::Path::new(&install).to_path_buf();
     if !install.is_empty() {
         data_dirs.push(base.join("data"));
-        // datadir 兜底：my.ini 里的 datadir= 可能指到别处（自定义安装/迁移）
-        if let Ok(ini) = std::fs::read_to_string(base.join("my.ini")) {
-            for line in ini.lines() {
-                let t = line.trim();
-                let Some(v) = t
-                    .strip_prefix("datadir=")
-                    .or_else(|| t.strip_prefix("datadir = "))
-                    .or_else(|| t.strip_prefix("datadir ="))
-                else {
-                    continue;
-                };
-                let v = v.trim().trim_matches('"').trim_matches('\'');
-                if v.is_empty() {
-                    continue;
-                }
-                let p = std::path::PathBuf::from(v);
-                // 相对路径按安装根解释
-                data_dirs.push(if p.is_absolute() { p } else { base.join(p) });
-            }
+        // datadir 兜底：registry 路径下的 my.ini（自定义安装/迁移时可能指到别处）
+        push_datadirs_from_ini(
+            &base.join("my.ini").to_string_lossy(),
+            Some(&base),
+            &mut data_dirs,
+        );
+    }
+    // 服务真实配置兜底（SCM QueryServiceConfig，2026-12-14 线上实证：registry
+    // 假设目录下无 data/*.err、退出码 0 且无事件——启动目录可能根本不对）。
+    // BinPath 的 --defaults-file=... 指向的 my.ini 是 Windows 眼中 mysqld 的
+    // 真实配置，datadir 以它为准。
+    let svc_name = crate::ops::env_repair::service_spec("mysql")
+        .map(|(s, _)| s)
+        .unwrap_or("MySQL80");
+    if let Some(bin) = crate::win_api::service_config_path(svc_name) {
+        if let Some(ini) = binpath_defaults_file(&bin) {
+            let ini_path = std::path::PathBuf::from(&ini);
+            let ini_base = ini_path.parent().map(|p| p.to_path_buf());
+            push_datadirs_from_ini(&ini, ini_base.as_deref(), &mut data_dirs);
         }
     }
     // 最后兜底：安装根下两层内搜 *.err（数据目录命名无法穷举）
@@ -920,13 +961,35 @@ pub(crate) fn service_error_detail(
     #[cfg(target_os = "windows")]
     {
         if target == "mysql" && action == "start" {
-            // 诊断三件套：SCM 事件日志（Windows 侧第一现场）→ data/*.err 尾部
-            // → 原始错误。任何一段缺省自动降级，绝不因为某段读不到而整体为空。
+            // 诊断四段：服务启动配置（SCM 真实 BinPath）→ 事件日志 → err 尾部
+            // → 原始错误。目录找没找对以 SCM 登记为准，不做任何假设。
             let mut sections = format!("诊断（{}）", chrono_like_now());
             let svc = crate::ops::env_repair::service_spec(target)
                 .map(|(s, _)| s)
-                .unwrap_or_default();
+                .unwrap_or("MySQL80");
+            // 服务启动配置：SCM QueryServiceConfig——Windows 眼中 mysqld 的
+            // 真实启动方式（含 --defaults-file），2026-12-14 线上实证 registry
+            // 假设路径下无 data/*.err，必须以此为准
+            match crate::win_api::service_config_path(svc) {
+                Some(bin) => {
+                    sections.push_str("\n—— 服务启动配置（SCM QueryServiceConfig）——\n");
+                    sections.push_str(&format!("BinPath = {bin}"));
+                    if let Some(ini) = binpath_defaults_file(&bin) {
+                        sections
+                            .push_str(&format!("\n--defaults-file = {ini}（datadir 以此为准）"));
+                    }
+                }
+                None => {
+                    sections.push_str("\n—— 服务启动配置：无法读取（服务可能未安装或已删除）");
+                }
+            }
+            // Windows 系统事件：按服务名查，查不到再按 "mysql" 放宽一次
             let ev = crate::win_api::service_event_log_recent(svc, 3);
+            let ev = if ev.is_empty() {
+                crate::win_api::service_event_log_recent("mysql", 3)
+            } else {
+                ev
+            };
             if !ev.is_empty() {
                 sections.push_str("\n—— Windows 系统事件（SCM 服务失败记录，最新在前）——\n");
                 sections.push_str(&ev.join("\n"));
@@ -940,7 +1003,7 @@ pub(crate) fn service_error_detail(
                 sections.push_str("\n—— MySQL 错误日志（data/*.err 尾部）——\n");
                 sections.push_str(&tail);
             } else {
-                sections.push_str("\n—— MySQL 错误日志：未找到 *.err（mysqld 可能未写出任何日志即退出，或 data 目录不在预期位置）");
+                sections.push_str("\n—— MySQL 错误日志：未找到 *.err（mysqld 可能未写出任何日志即退出，或 data 目录不在预期位置——上方 BinPath/--defaults-file 即真实位置）");
             }
             return format!("{err}\n{sections}");
         }
@@ -958,6 +1021,12 @@ fn chrono_like_now() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
+/// POST /api/env/repair/service —— 启动 / 停止平台注册的第三方服务。
+/// 分两类：
+/// - mysql/redis/java：Windows 服务，SCM API 直发（应用整体管理员，无提权脚本）
+/// - nginx：**不注册 Windows 服务**，由平台进程管理器托管——直接复用
+///   orchestrator::start_with_deps / procs.stop（与服务运维面板同一套逻辑），
+///   修复中心卡片上的启停按钮点了就能用，而不是甩一句「去别的面板」。
 pub async fn service_action(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ServiceActionReq>,
@@ -2057,14 +2126,16 @@ pub async fn service_action(
                 // 失败详情：start 提前 STOPPED 带退出码（1067=进程意外终止）；
                 // mysql 再附 data/*.err 尾部；START_PENDING 超时说明还在恢复中。
                 let base = match &outcome {
-                    Ok((false, Some((_, code)))) if verb == "start" => format!(
-                        "启动失败：服务进程已退出（SCM 退出码 {code}{}）",
-                        if *code == 1067 {
+                    Ok((false, Some((_, code)))) if verb == "start" => {
+                        let hint = if *code == 1067 {
                             "，进程意外终止——常见原因：数据文件损坏/端口占用/配置错误"
+                        } else if *code == 0 {
+                            "，进程正常退出——常见于 mysqld 以错误参数被拉起（--defaults-file 路径不存在、服务指向了非服务模式命令）或启动后立即自行退出"
                         } else {
                             ""
-                        }
-                    ),
+                        };
+                        format!("启动失败：服务进程已退出（SCM 退出码 {code}{hint}）")
+                    }
                     Ok((false, Some((_, code)))) => format!(
                         "停止失败：服务仍在运行（SCM 退出码 {code}）"
                     ),

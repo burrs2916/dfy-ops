@@ -106,6 +106,12 @@ pub fn service_event_log_recent(name: &str, max: usize) -> Vec<String> {
     imp::service_event_log_recent(name, max)
 }
 
+/// 服务真实启动命令（QueryServiceConfig → lpBinaryPathName，含 --defaults-file）。
+/// 仅 Windows；非 Windows 返回 None。
+pub fn service_config_path(name: &str) -> Option<String> {
+    imp::service_config_path(name)
+}
+
 /// 用系统默认处理器打开 URL/文件（ShellExecuteExW verb=open，等价双击）。
 pub fn open_url(target: &str) -> Result<(), String> {
     imp::open_url(target)
@@ -500,6 +506,46 @@ mod imp {
         out
     }
 
+    /// 查询服务真实启动命令（QueryServiceConfig → lpBinaryPathName）。
+    /// 这是 Windows 眼中该服务的实际启动方式——含 mysqld 的
+    /// --defaults-file=...。2026-12-14 线上实证：按 registry 假设的安装目录
+    /// 找不到 data/*.err，退出码 0 且无事件——必须以 SCM 登记的配置为准。
+    pub fn service_config_path(name: &str) -> Option<String> {
+        use windows_sys::Win32::System::Services::{
+            QueryServiceConfigW, QUERY_SERVICE_CONFIGW, SERVICE_QUERY_CONFIG,
+        };
+        unsafe {
+            let svc = open_service(name, SERVICE_QUERY_CONFIG)?;
+            let mut need = 0u32;
+            let _ = QueryServiceConfigW(svc, std::ptr::null_mut(), 0, &mut need);
+            if need == 0 {
+                CloseServiceHandle(svc);
+                return None;
+            }
+            let mut buf = vec![0u8; need as usize];
+            let mut ret = 0u32;
+            let ok = QueryServiceConfigW(
+                svc,
+                buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW,
+                need,
+                &mut ret,
+            );
+            let out = if ok != 0 {
+                let cfg = &*(buf.as_ptr() as *const QUERY_SERVICE_CONFIGW);
+                let p = cfg.lpBinaryPathName;
+                let mut len = 0usize;
+                while *p.add(len) != 0 {
+                    len += 1;
+                }
+                Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)))
+            } else {
+                None
+            };
+            CloseServiceHandle(svc);
+            out
+        }
+    }
+
     pub fn service_stop(name: &str) -> Result<(), String> {
         use windows_sys::Win32::System::Services::{
             ControlService, SERVICE_CONTROL_STOP, SERVICE_STOP,
@@ -579,6 +625,9 @@ mod imp {
     }
     pub fn service_event_log_recent(_name: &str, _max: usize) -> Vec<String> {
         Vec::new()
+    }
+    pub fn service_config_path(_name: &str) -> Option<String> {
+        None
     }
     pub fn service_stop(_name: &str) -> Result<(), String> {
         Err("服务管理仅支持 Windows 目标机".into())
