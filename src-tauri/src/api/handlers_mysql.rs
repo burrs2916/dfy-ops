@@ -295,7 +295,10 @@ fn like_where(
 
 /// GET /api/mysql/overview —— 连接信息 + 版本 + 库列表（服务未运行时其余字段降级）。
 pub async fn overview(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let running = blocking(|| crate::ops::env_repair::service_running("MySQL80")).await;
+    // 运行态 = mysqld 实测存活（进程映像/3306）——绝不查 Windows 服务注册：
+    // 平台托管定案后 SCM 注册已删（2026-12-14 用户实证：旧判定
+    // service_running("MySQL80") 恒 false，按钮永远显示「启动」不翻转）
+    let running = blocking(crate::ops::mysql_hosting::mysqld_running).await;
     let cred = mysql_credential::load(&state.config_dir);
     let (cred_port, cred_user) = (cred.port, cred.user.clone());
     let has_password = !cred.password.is_empty();
