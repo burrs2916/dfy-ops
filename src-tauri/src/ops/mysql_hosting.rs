@@ -1,0 +1,260 @@
+//! MySQL 平台托管（2026-12-14 用户定案）：
+//! 安装、启动、停止、重装全部走安装目录依赖链（C:/services/mysql 内的
+//! mysqld.exe + 平台写的 my.ini + 平台托管凭据），**不经 Windows SCM**。
+//!
+//! 为什么脱离 SCM：SCM 通道吞掉 mysqld 的全部第一现场——2026-12-14 线上
+//! 实证「SCM 退出码 0 + Windows 事件无记录 + 假设路径无 *.err」三合一，
+//! mysqld 以错误参数被拉起时一行日志都不留。平台进程管理器直接 spawn 后，
+//! stdout/stderr 进内存环、正式错误日志固定写 data/mysql.err（my.ini
+//! log-error），「为什么起不来」当场可见。
+//!
+//! 优雅停止：mysqld 退出要做 InnoDB 清理，强杀会导致下次启动走崩溃恢复
+//! （可能数分钟）。这里用安装目录自带的 mysqladmin.exe + 平台托管凭据发
+//! SHUTDOWN——凭据、工具、配置全在我们声明的路径里，不依赖任何系统状态。
+
+/// 历史遗留的 Windows 服务名（旧版本平台/官方安装器注册过）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub const LEGACY_SERVICE: &str = "MySQL80";
+
+/// 从 Windows 服务注册脱钩（幂等）：服务存在则停旧 + 删注册。
+/// 平台托管后 SCM 对 mysqld 没有任何管辖权——删干净，避免 Windows 服务
+/// 恢复策略在强杀后把 mysqld 拉回来（线上实证过「停了又活」）。
+pub fn detach_windows_service() {
+    #[cfg(target_os = "windows")]
+    {
+        if !crate::ops::env_repair::service_exists(LEGACY_SERVICE) {
+            return;
+        }
+        crate::debug_log::entry(
+            crate::ops::process::PROC_SCOPE,
+            "INFO",
+            "mysql_hosting",
+            "detach",
+            "检测到历史 Windows 服务注册 MySQL80：停旧 + 删注册（平台托管接管）",
+        );
+        let _ = crate::win_api::service_stop(LEGACY_SERVICE);
+        for _ in 0..40 {
+            if !crate::ops::env_repair::service_running(LEGACY_SERVICE) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let _ = crate::win_api::service_delete(LEGACY_SERVICE);
+        crate::debug_log::entry(
+            crate::ops::process::PROC_SCOPE,
+            "INFO",
+            "mysql_hosting",
+            "detached",
+            "MySQL80 服务注册已删除——mysqld 从此只由平台进程管理器管辖",
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {}
+}
+
+/// mysqld 是否在跑：进程映像优先（平台/外部实例都算），3306 端口兜底
+///（进程名不可见的极端场景）。
+pub fn mysqld_running() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if crate::win_api::all_image_pids()
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("mysqld.exe"))
+        {
+            return true;
+        }
+    }
+    crate::ops::health::check_tcp("127.0.0.1", 3306, 800)
+}
+
+/// 平台托管启动（同步）：未安装明确报错（显式启动必须说话，依赖链静默跳过
+/// 是 spawnable 守卫的事）→ SCM 脱钩（幂等）→ 进程管理器按 registry run_cmd
+/// spawn（安装目录 mysqld + 平台 my.ini）→ 端口就绪等待（90s 预算）。
+/// 失败信息由 wait_ready 带回：退出码 + stdout 内存环尾部——mysqld 第一现场。
+pub fn start_sync(
+    procs: &crate::ops::process::ProcManager,
+    defs: &[crate::ops::registry::ServiceDef],
+) -> Result<(), String> {
+    let Some(def) = defs.iter().find(|d| d.id == "mysql") else {
+        return Err("服务注册表缺少 mysql 定义".into());
+    };
+    let exe = std::path::Path::new(&def.install_dir)
+        .join("bin")
+        .join("mysqld.exe");
+    if !exe.is_file() {
+        return Err(format!(
+            "MySQL 未安装（未找到 {}）——请先到「修复中心 → 安装维护」安装平台版本",
+            exe.display()
+        ));
+    }
+    detach_windows_service();
+    let results = crate::ops::orchestrator::start_with_deps(procs, defs, "mysql");
+    match results.iter().find(|r| !r.ok) {
+        Some(r) => Err(r
+            .error
+            .clone()
+            .unwrap_or_else(|| "启动失败：进程已退出".into())),
+        None => Ok(()),
+    }
+}
+
+/// 平台托管停止（同步）。顺序：SCM 脱钩（历史注册存在时 SCM stop 本身就是
+/// 优雅停机，停完删注册）→ mysqladmin 优雅停止（平台托管凭据）→ 句柄树/端口
+/// 强杀兜底。绝不把非优雅停机当首选：mysqld 退出要做 InnoDB 清理，强杀后
+/// 下次启动走崩溃恢复。
+/// 返回 Ok(true)=有实例被停止；Ok(false)=本就未运行。
+pub fn stop_sync(
+    install_dir: &str,
+    cred: &crate::ops::mysql_credential::MysqlCredential,
+    procs: &crate::ops::process::ProcManager,
+) -> Result<bool, String> {
+    let running_before = mysqld_running();
+    // 1. 历史 SCM 注册：停旧（优雅）+ 删注册——脱钩是幂等维护动作
+    detach_windows_service();
+    if !mysqld_running() {
+        // detach 的 SCM stop 可能刚停掉旧实例；此前就没跑则如实返回
+        return Ok(running_before);
+    }
+    // 2. 优雅停止：安装目录 mysqladmin + 平台托管凭据
+    if graceful_stop_sync(install_dir, cred)? {
+        crate::debug_log::entry(
+            crate::ops::process::PROC_SCOPE,
+            "INFO",
+            "stop",
+            "mysql_platform_stopped",
+            "MySQL 已优雅停止（mysqladmin SHUTDOWN，端口已释放）",
+        );
+        return Ok(true);
+    }
+    // 3. 强杀兜底：平台句柄树 + 3306 端口清场
+    crate::debug_log::entry(
+        crate::ops::process::PROC_SCOPE,
+        "WARN",
+        "stop",
+        "mysql_force_fallback",
+        "优雅停止未生效，转强杀兜底（句柄树 + 3306 端口）——下次启动可能走 InnoDB 崩溃恢复",
+    );
+    let _ = procs.stop_deep("mysql", &[3306]);
+    for _ in 0..20 {
+        if !mysqld_running() {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    Err("停止超时（10s 内 mysqld 仍在运行）——可能有长事务在回滚，请稍后重试".into())
+}
+
+/// mysqladmin.exe 候选路径（优先级）：安装目录顶层 bin → 一层嵌套 bin
+/// （zip 解压布局差异）。全部不存在时返回空（优雅停止不可用，走强杀兜底）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn mysqladmin_candidates(install_dir: &str) -> Vec<String> {
+    let root = install_dir.trim_end_matches(['/', '\\']);
+    let mut out = Vec::new();
+    for bin in [
+        format!("{root}\\bin\\mysqladmin.exe"),
+        format!("{root}\\bin\\bin\\mysqladmin.exe"),
+    ] {
+        if std::path::Path::new(&bin).is_file() {
+            out.push(bin);
+        }
+    }
+    out
+}
+
+/// 优雅停止（同步）：mysqladmin shutdown（平台托管凭据）→ 轮询 3306 关闭
+/// （30s 预算，InnoDB 清理需要时间）。
+/// 返回 Ok(true)=已停止；Ok(false)=优雅通道没成（工具缺失/凭据不符/超时），
+/// 调用方应走进程树强杀兜底。
+pub fn graceful_stop_sync(
+    install_dir: &str,
+    cred: &crate::ops::mysql_credential::MysqlCredential,
+) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(admin) = mysqladmin_candidates(install_dir).into_iter().next() else {
+            crate::debug_log::entry(
+                crate::ops::process::PROC_SCOPE,
+                "WARN",
+                "mysql_hosting",
+                "graceful_no_tool",
+                &format!("优雅停止不可用：{install_dir} 未找到 mysqladmin.exe，转强杀兜底"),
+            );
+            return Ok(false);
+        };
+        crate::debug_log::entry(
+            crate::ops::process::PROC_SCOPE,
+            "INFO",
+            "mysql_hosting",
+            "graceful_begin",
+            &format!(
+                "优雅停止：{admin} -u {} shutdown（平台托管凭据）",
+                cred.user
+            ),
+        );
+        let mut c = crate::win_cmd::std_cmd(&admin);
+        c.args(["-u", &cred.user]);
+        if !cred.password.is_empty() {
+            c.arg(format!("-p{}", cred.password));
+        }
+        c.arg("shutdown");
+        let out = c
+            .output()
+            .map_err(|e| format!("无法运行 mysqladmin.exe：{e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let err = if err.is_empty() {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            } else {
+                err
+            };
+            crate::debug_log::entry(
+                crate::ops::process::PROC_SCOPE,
+                "WARN",
+                "mysql_hosting",
+                "graceful_rejected",
+                &format!("mysqladmin shutdown 被拒（凭据可能已变更）：{err}"),
+            );
+            return Ok(false);
+        }
+        // 轮询等 mysqld 真正退出（InnoDB 清理 + 端口释放）
+        for _ in 0..60 {
+            if !crate::ops::health::check_tcp("127.0.0.1", cred.port, 800) {
+                crate::debug_log::entry(
+                    crate::ops::process::PROC_SCOPE,
+                    "INFO",
+                    "mysql_hosting",
+                    "graceful_done",
+                    "mysqld 已优雅退出（端口已释放）",
+                );
+                return Ok(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        crate::debug_log::entry(
+            crate::ops::process::PROC_SCOPE,
+            "WARN",
+            "mysql_hosting",
+            "graceful_timeout",
+            "mysqladmin shutdown 已受理但 30s 内端口未释放（可能有长事务在回滚）",
+        );
+        Ok(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (install_dir, cred);
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mysqladmin_candidates_prefers_toplevel_bin() {
+        assert!(
+            mysqladmin_candidates("C:/services/mysql").is_empty(),
+            "不存在的目录应返回空"
+        );
+    }
+}

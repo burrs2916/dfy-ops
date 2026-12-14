@@ -961,49 +961,63 @@ pub(crate) fn service_error_detail(
     #[cfg(target_os = "windows")]
     {
         if target == "mysql" && action == "start" {
-            // 诊断四段：服务启动配置（SCM 真实 BinPath）→ 事件日志 → err 尾部
-            // → 原始错误。目录找没找对以 SCM 登记为准，不做任何假设。
+            // 诊断四段（平台托管版，2026-12-14）：平台启动配置 → spawn 输出
+            // 尾部 → SCM 残留检查 → err 尾部 → 原始错误。启动链全在我们声明的
+            // 安装目录里，第一现场来自 stdout 内存环与 data/mysql.err。
             let mut sections = format!("诊断（{}）", chrono_like_now());
-            let svc = crate::ops::env_repair::service_spec(target)
-                .map(|(s, _)| s)
-                .unwrap_or("MySQL80");
-            // 服务启动配置：SCM QueryServiceConfig——Windows 眼中 mysqld 的
-            // 真实启动方式（含 --defaults-file），2026-12-14 线上实证 registry
-            // 假设路径下无 data/*.err，必须以此为准
-            match crate::win_api::service_config_path(svc) {
-                Some(bin) => {
-                    sections.push_str("\n—— 服务启动配置（SCM QueryServiceConfig）——\n");
-                    sections.push_str(&format!("BinPath = {bin}"));
-                    if let Some(ini) = binpath_defaults_file(&bin) {
-                        sections
-                            .push_str(&format!("\n--defaults-file = {ini}（datadir 以此为准）"));
+            let install = registry_install_dir(state, "mysql");
+            // ① 平台启动配置：registry run_cmd（安装目录 mysqld + 平台 my.ini）
+            let def = state.registry.iter().find(|d| d.id == "mysql").cloned();
+            let run_cmd = def.as_ref().map(|d| d.run_cmd.clone()).unwrap_or_default();
+            sections.push_str("\n—— 平台启动配置（安装目录依赖链）——");
+            sections.push_str(&format!("\n安装目录 = {install}"));
+            sections.push_str(&format!("\n启动命令 = {run_cmd}"));
+            if !install.is_empty() {
+                let ini = format!("{}\\my.ini", install.trim_end_matches(['/', '\\']));
+                let exe = format!("{}\\bin\\mysqld.exe", install.trim_end_matches(['/', '\\']));
+                sections.push_str(&format!(
+                    "\nmy.ini = {ini}（{}）",
+                    if std::path::Path::new(&ini).is_file() {
+                        "存在"
+                    } else {
+                        "缺失——重装可重建"
                     }
-                }
-                None => {
-                    sections.push_str("\n—— 服务启动配置：无法读取（服务可能未安装或已删除）");
-                }
+                ));
+                sections.push_str(&format!(
+                    "\nbin/mysqld.exe = {}",
+                    if std::path::Path::new(&exe).is_file() {
+                        "存在"
+                    } else {
+                        "缺失（未安装或目录不完整）"
+                    }
+                ));
             }
-            // Windows 系统事件：按服务名查，查不到再按 "mysql" 放宽一次
-            let ev = crate::win_api::service_event_log_recent(svc, 3);
-            let ev = if ev.is_empty() {
-                crate::win_api::service_event_log_recent("mysql", 3)
+            // ② spawn 输出尾部：stdout/stderr 内存环——mysqld 秒退的原因就在这
+            let dir2 = install.clone();
+            let spawn_tail = crate::ops::process::ProcManager::spawn_log_tail("mysql", &dir2, 25);
+            if spawn_tail.is_empty() {
+                sections.push_str("\n—— 进程输出：无捕获（进程未由平台拉起，或输出为空）");
             } else {
-                ev
-            };
-            if !ev.is_empty() {
-                sections.push_str("\n—— Windows 系统事件（SCM 服务失败记录，最新在前）——\n");
-                sections.push_str(&ev.join("\n"));
-            } else {
-                sections.push_str(
-                    "\n—— Windows 系统事件：无相关记录（服务可能启动前就失败，或事件日志不可读）",
-                );
+                sections.push_str("\n—— 进程输出（stdout/stderr 尾部，最新在下）——\n");
+                sections.push_str(&spawn_tail.join("\n"));
             }
+            // ③ SCM 残留检查：历史注册会干扰平台托管（Windows 恢复策略复活进程）
+            let has_legacy =
+                crate::ops::env_repair::service_exists(crate::ops::mysql_hosting::LEGACY_SERVICE);
+            sections.push_str(if has_legacy {
+                "\n—— Windows 服务残留：仍存在 MySQL80 注册（会干扰平台托管——到修复中心卸载重装一次即自动清除）"
+            } else {
+                "\n—— Windows 服务残留：无（mysqld 完全归平台管辖）"
+            });
+            // ④ err 尾部：data/mysql.err（log-error 固定名）或历史主机名 *.err
             let tail = mysql_error_log_tail(state);
             if !tail.is_empty() {
                 sections.push_str("\n—— MySQL 错误日志（data/*.err 尾部）——\n");
                 sections.push_str(&tail);
             } else {
-                sections.push_str("\n—— MySQL 错误日志：未找到 *.err（mysqld 可能未写出任何日志即退出，或 data 目录不在预期位置——上方 BinPath/--defaults-file 即真实位置）");
+                sections.push_str(
+                    "\n—— MySQL 错误日志：未找到 *.err（mysqld 可能未写出任何日志即退出——以进程输出段为准）",
+                );
             }
             return format!("{err}\n{sections}");
         }
@@ -1590,6 +1604,115 @@ pub async fn service_action(
         );
         crate::ops_events::record("user", "gateway-console", "start", true, "");
         return Json(serde_json::json!({ "ok": true, "running": true, "message": msg }));
+    }
+
+    // mysql：平台托管通道（2026-12-14 用户定案——启停全走安装目录依赖链，
+    // 不经 Windows SCM：SCM 吞掉 mysqld 第一现场，「退出码 0 + 无事件 + 无 err」
+    // 三合一线上实证）。启动/停止/重启逻辑单一来源在 ops::mysql_hosting。
+    if req.target == "mysql" {
+        if !matches!(req.action.as_str(), "start" | "stop") {
+            return Json(
+                serde_json::json!({ "ok": false, "error": format!("未知操作：{}", req.action) }),
+            );
+        }
+        let running_before = blocking(crate::ops::mysql_hosting::mysqld_running).await;
+        crate::debug_log::entry(
+            crate::ops::process::PROC_SCOPE,
+            "INFO",
+            "service_action",
+            "request",
+            &format!(
+                "target=mysql action={} 操作前={}（平台托管通道，安装目录依赖链）",
+                req.action,
+                if running_before {
+                    "运行中"
+                } else {
+                    "已停止"
+                }
+            ),
+        );
+        let action_label = if req.action == "start" {
+            "启动"
+        } else {
+            "停止"
+        };
+        let verb = req.action.clone();
+        let st = state.clone();
+        let res = blocking(move || {
+            if verb == "start" {
+                crate::ops::mysql_hosting::start_sync(&st.procs, &st.registry).map(|_| true)
+            } else {
+                let dir = st
+                    .registry
+                    .iter()
+                    .find(|d| d.id == "mysql")
+                    .map(|d| d.install_dir.clone())
+                    .unwrap_or_else(|| "C:/services/mysql".into());
+                let cred = crate::ops::mysql_credential::load(&st.config_dir);
+                crate::ops::mysql_hosting::stop_sync(&dir, &cred, &st.procs)
+            }
+        })
+        .await;
+        let started = req.action == "start";
+        match res {
+            Ok(false) => {
+                // 停止通道返回 false = 本就未运行；启动通道不会返回 false
+                crate::ops_events::record("user", "mysql", "stop", true, "本就未运行");
+                return Json(
+                    serde_json::json!({ "ok": true, "running": false, "message": "MySQL 本就未运行" }),
+                );
+            }
+            Ok(true) => {
+                crate::debug_log::entry(
+                    crate::ops::process::PROC_SCOPE,
+                    "INFO",
+                    "service_action",
+                    &req.action,
+                    &format!(
+                        "target=mysql 平台托管{action_label}完成，耗时={:?}",
+                        t0.elapsed()
+                    ),
+                );
+                let running = if started {
+                    blocking(crate::ops::mysql_hosting::mysqld_running).await
+                } else {
+                    false
+                };
+                crate::ops_events::record(
+                    "user",
+                    "mysql",
+                    &req.action,
+                    true,
+                    &format!("手动{action_label}成功（平台托管通道，运行={running}）"),
+                );
+                let msg = if started {
+                    "MySQL 已启动（平台托管，数据目录在 C:/services/mysql 内）"
+                } else {
+                    "MySQL 已停止"
+                };
+                return Json(serde_json::json!({ "ok": true, "running": running, "message": msg }));
+            }
+            Err(e) => {
+                // 启动失败：诊断四段（平台启动配置/spawn 尾部/err 尾部/SCM 残留）
+                let detail = if started {
+                    service_error_detail(&state, "mysql", "start", &e)
+                } else {
+                    e.clone()
+                };
+                crate::debug_log::entry(
+                    crate::ops::process::PROC_SCOPE,
+                    "ERROR",
+                    "service_action",
+                    &req.action,
+                    &format!(
+                        "target=mysql {action_label}失败：{detail} 耗时={:?}",
+                        t0.elapsed()
+                    ),
+                );
+                crate::ops_events::record("user", "mysql", &req.action, false, &detail);
+                return Json(serde_json::json!({ "ok": false, "error": detail }));
+            }
+        }
     }
 
     // dfy-backend：进程管理器通道（registry run_cmd = {java} -jar dfy-server.jar，

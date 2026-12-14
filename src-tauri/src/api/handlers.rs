@@ -628,6 +628,18 @@ pub async fn start_service(
             "error": "静态托管服务：由 nginx 反代承载，无需启动；检测按端口可达性判定"}));
     }
     let id_for_result = id.clone();
+    // mysql 平台托管：显式启动走专用通道（未安装明确报错 + SCM 脱钩）——
+    // 通用链对未安装服务静默跳过，显式操作必须说话
+    if id == "mysql" {
+        let st = state.clone();
+        let res =
+            blocking(move || crate::ops::mysql_hosting::start_sync(&st.procs, &st.registry)).await;
+        return Json(serde_json::json!({
+            "ok": res.is_ok(),
+            "id": id_for_result,
+            "error": res.err(),
+        }));
+    }
     let results =
         blocking(move || orchestrator::start_with_deps(&state.procs, &state.registry, &id)).await;
     Json(serde_json::json!({
@@ -643,11 +655,9 @@ pub async fn stop_service(
 ) -> Json<serde_json::Value> {
     // 克隆声明端口后再进 blocking：stop_deep 无句柄时按端口强杀外部拉起的实例
     if id == "mysql" {
-        // mysql 是 Windows 服务（MySQL80）托管：停止必须走 SCM 优雅通道。
-        // 走 stop_deep 兜底 = 按 3306 端口强杀 mysqld——SCM 按恢复策略把服务
-        // 拉回来（线上实测：第一次停了又活，第二次才停住），而且强杀是非优雅
-        // 停机，InnoDB 要走崩溃恢复。
-        return mysql_service_stop().await;
+        // mysql 平台托管（2026-12-14 定案）：启停走安装目录依赖链——优雅优先，
+        // SCM 只在「脱钩」时被碰一次。绝不 stop_deep 首选强杀（InnoDB 崩溃恢复）。
+        return mysql_service_stop(state).await;
     }
     let def_ports = match find_def(&state, &id) {
         Some(d) if d.static_site => {
@@ -680,10 +690,9 @@ pub async fn restart_service(
         return Json(serde_json::json!({"ok": false,
             "error": "静态托管服务：无独立进程，无需重启（更新前端请直接覆盖部署目录）"}));
     }
-    // mysql：Windows 服务（MySQL80）托管，重启走 SCM 纯 Rust 通道。
-    // 绝不能落到下面的进程管理器通道：mysql 是 third_party，start_with_deps
-    // 会跳过它，而 stop_deep 却按 3306 强杀 mysqld——「重启」变成「只杀不启」；
-    // 端口强杀还是非优雅停机，InnoDB 要走崩溃恢复，异常退出后服务起不来。
+    // mysql 平台托管：重启 = 平台停止（优雅优先）+ 平台启动（SCM 脱钩 +
+    // 进程管理器 spawn + 端口就绪等待）。绝不落到通用通道：spawnable 为 false
+    // 时（未安装）通用链会静默跳过，「重启」变成「只停不启」。
     if id == "mysql" {
         return mysql_service_restart(state).await;
     }
@@ -712,53 +721,35 @@ pub async fn restart_service(
     }))
 }
 
-/// MySQL80 SCM 停止（同步，纯 Rust 直调 Win32）。
-/// Ok(true)=已停止；Ok(false)=本就未运行。绝不按端口强杀：mysqld 退出要做
-/// InnoDB 清理，SCM stop 后轮询等真正退出；长事务回滚超预算时明确告知。
-fn mysql_scm_stop_sync() -> Result<bool, String> {
-    let svc = "MySQL80";
-    if !crate::ops::env_repair::service_running(svc) {
-        return Ok(false);
-    }
-    crate::win_api::service_stop(svc).map_err(|e| format!("停止 MySQL80 服务失败：{e}"))?;
-    for _ in 0..40 {
-        if !crate::ops::env_repair::service_running(svc) {
-            return Ok(true);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-    Err("停止 MySQL80 服务超时（20s 内未退出，可能有长事务在回滚），请稍后重试".to_string())
+/// 平台 mysql 安装目录（registry 声明优先，缺省回退约定路径）。
+fn mysql_install_dir(state: &AppState) -> String {
+    state
+        .registry
+        .iter()
+        .find(|d| d.id == "mysql")
+        .map(|d| d.install_dir.clone())
+        .unwrap_or_else(|| "C:/services/mysql".into())
 }
 
-/// MySQL80 SCM 启动（同步，纯 Rust 直调 Win32）：发起启动后轮询 RUNNING
-///（MySQL 冷启动/崩溃恢复可能较慢，30s 预算）。
-fn mysql_scm_start_sync() -> Result<(), String> {
-    let svc = "MySQL80";
-    crate::win_api::service_start(svc).map_err(|e| format!("启动 MySQL80 服务失败：{e}"))?;
-    for _ in 0..60 {
-        if crate::ops::env_repair::service_running(svc) {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-    Err(
-        "MySQL80 服务已发起启动但 30s 内未进入 RUNNING（可能 InnoDB 崩溃恢复中或配置错误）"
-            .to_string(),
-    )
-}
-
-/// MySQL 停止（SCM 服务通道，纯 Rust）。服务总览的「停止」按钮走这里——
-/// 与重启共用同一停止实现，规则单一来源。
-async fn mysql_service_stop() -> Json<serde_json::Value> {
+/// MySQL 停止（平台托管通道）。服务总览的「停止」按钮走这里——
+/// 与重启共用同一停止实现（ops::mysql_hosting::stop_sync），规则单一来源。
+async fn mysql_service_stop(state: Arc<AppState>) -> Json<serde_json::Value> {
     let t0 = Instant::now();
-    match blocking(mysql_scm_stop_sync).await {
+    let st = state.clone();
+    let r = blocking(move || {
+        let dir = mysql_install_dir(&st);
+        let cred = crate::ops::mysql_credential::load(&st.config_dir);
+        crate::ops::mysql_hosting::stop_sync(&dir, &cred, &st.procs)
+    })
+    .await;
+    match r {
         Ok(false) => {
             crate::debug_log::entry(
                 crate::ops::process::PROC_SCOPE,
                 "INFO",
                 "stop",
                 "mysql_already_down",
-                "target=mysql MySQL80 本就未运行，视为停止成功",
+                "target=mysql 本就未运行，视为停止成功",
             );
             Json(serde_json::json!({ "ok": true, "id": "mysql", "message": "MySQL 本就未运行" }))
         }
@@ -768,14 +759,14 @@ async fn mysql_service_stop() -> Json<serde_json::Value> {
                 "INFO",
                 "stop",
                 "mysql_stopped",
-                &format!("target=mysql SCM 停止成功，耗时={:?}", t0.elapsed()),
+                &format!("target=mysql 平台托管停止成功，耗时={:?}", t0.elapsed()),
             );
             crate::ops_events::record(
                 "user",
                 "mysql",
                 "stop",
                 true,
-                "MySQL 服务已停止（SCM 通道）",
+                "MySQL 已停止（平台托管通道，优雅优先）",
             );
             Json(serde_json::json!({ "ok": true, "id": "mysql", "message": "MySQL 已停止" }))
         }
@@ -793,27 +784,32 @@ async fn mysql_service_stop() -> Json<serde_json::Value> {
     }
 }
 
-/// MySQL 重启（SCM 服务通道，纯 Rust：win_api 直调 Win32，不经 cmd/net/sc）。
-///
-/// 停止阶段绝不强杀：mysqld 退出要做 InnoDB 清理，SCM stop 后轮询等真正退出；
-/// 启动阶段发起 SCM start 后轮询 RUNNING（MySQL 冷启动/崩溃恢复可能较慢）。
-/// 启动失败把 data/*.err 错误日志尾部直接带回给前端——异常退出后起不来
-/// 的第一现场（表空间损坏/端口占用/配置错误）当场可见。
+/// MySQL 重启（平台托管通道）：停止（优雅优先）→ 启动（SCM 脱钩 + 进程
+/// 管理器 spawn + 端口就绪等待）。启动失败把 mysqld 第一现场（stdout 内存环
+/// 尾部 + data/mysql.err 尾部）直接带回给前端。
 async fn mysql_service_restart(state: Arc<AppState>) -> Json<serde_json::Value> {
     let t0 = Instant::now();
-    let stopped = blocking(mysql_scm_stop_sync).await;
+    let st = state.clone();
+    let stopped = blocking(move || {
+        let dir = mysql_install_dir(&st);
+        let cred = crate::ops::mysql_credential::load(&st.config_dir);
+        crate::ops::mysql_hosting::stop_sync(&dir, &cred, &st.procs)
+    })
+    .await;
     if let Err(e) = stopped {
         crate::debug_log::entry(
             crate::ops::process::PROC_SCOPE,
             "ERROR",
             "restart",
             "mysql_stop",
-            &format!("target=mysql SCM 停止失败：{e} 耗时={:?}", t0.elapsed()),
+            &format!("target=mysql 停止失败：{e} 耗时={:?}", t0.elapsed()),
         );
         crate::ops_events::record("user", "mysql", "restart", false, &e);
         return Json(serde_json::json!({ "ok": false, "id": "mysql", "error": e }));
     }
-    let start_res = blocking(mysql_scm_start_sync).await;
+    let st = state.clone();
+    let start_res =
+        blocking(move || crate::ops::mysql_hosting::start_sync(&st.procs, &st.registry)).await;
     match start_res {
         Ok(()) => {
             crate::debug_log::entry(
@@ -821,22 +817,19 @@ async fn mysql_service_restart(state: Arc<AppState>) -> Json<serde_json::Value> 
                 "INFO",
                 "restart",
                 "mysql_done",
-                &format!(
-                    "target=mysql SCM 重启成功，服务 RUNNING，耗时={:?}",
-                    t0.elapsed()
-                ),
+                &format!("target=mysql 平台托管重启成功，耗时={:?}", t0.elapsed()),
             );
             crate::ops_events::record(
                 "user",
                 "mysql",
                 "restart",
                 true,
-                "MySQL 服务重启成功（SCM 通道）",
+                "MySQL 重启成功（平台托管通道）",
             );
             Json(serde_json::json!({ "ok": true, "id": "mysql", "message": "MySQL 已重启" }))
         }
         Err(e) => {
-            // 启动失败：把 data/*.err 尾部带回（修复中心的诊断通道，直接复用）
+            // 启动失败：mysqld 第一现场带回（修复中心的诊断通道，直接复用）
             let detail =
                 crate::api::handlers_repair::service_error_detail(&state, "mysql", "start", &e);
             crate::debug_log::entry(

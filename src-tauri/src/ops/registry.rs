@@ -363,22 +363,28 @@ fn builtin() -> Vec<ServiceDef> {
             java_major: None,
             install_dir: "C:/services/mysql".into(),
             build_cmd: None,
-            run_cmd: String::new(),
+            // 平台托管启动链：安装目录内的 mysqld + 我们自己写的 my.ini。
+            // 2026-12-14 用户定案：安装、启动、停止、重装全部走安装目录依赖链，
+            // 不注册/不经 Windows SCM——SCM 会吞掉启动失败的真实原因（退出码 0
+            // + 无事件 + 无日志三合一线上实证），平台进程管理器直接 spawn 能把
+            // mysqld 的第一现场带回前端。
+            run_cmd: "C:/services/mysql/bin/mysqld.exe --defaults-file=C:/services/mysql/my.ini"
+                .into(),
             ports: vec![3306],
             process_names: vec!["mysqld".into(), "mysqld.exe".into()],
             product_names: vec![],
             health_url: None,
-            // MySQL 错误日志：data/*.err（主机名命名、无法预先固定文件名）——
-            // 目录声明 + 监控中心枚举 *.err（2026-12-14 用户定案：MySQL 日志
-            // 必须进监控中心可观察）。janitor 对目录声明不轮转不清理，安全。
+            // MySQL 正式日志：data/*.err（my.ini log-error 固定为 data/mysql.err，
+            // 历史安装为主机名命名的 *.err）——目录声明 + 监控中心枚举。
+            // janitor 对目录声明不轮转不清理，安全。
             log_paths: vec!["C:/services/mysql/data".into()],
             depends_on: vec![],
             is_daemon: true,
-            third_party: true,
+            third_party: false,
             remote_only: false,
             static_site: false,
             requires: vec![],
-            description: "第三方业务数据库，平台只检测不托管；实际监听端口由进程反查（本机由 OrbStack 容器提供，走端口兜底探测）。".into(),
+            description: "MySQL 业务库：平台安装到 C:/services/mysql（my.ini/datadir 均在安装目录内），平台进程管理器直接托管启停——不注册 Windows 服务，全生命周期走安装目录依赖链。".into(),
         },
         ServiceDef {
             id: "redis".into(),
@@ -542,14 +548,16 @@ mod tests {
         assert!(d.ports.is_empty() && !d.process_names.is_empty());
     }
 
-    /// 回归：内置注册表必须包含第三方依赖 vernemq/minio/mysql/redis/greptime
+    /// 回归：内置注册表必须包含第三方依赖 vernemq/minio/redis/greptime
     /// （thirdParty=true），且自研服务 thirdParty=false。Redis/VerneMQ/MinIO/GreptimeDB
     /// 额外声明 remoteOnly（纯远程部署模式：本机不安装，检测 = 「远程部署」配置页
     /// 托管的端点可达性），且不残留本地安装目录/进程名——防止远程化后又混回本地安装语义。
+    /// mysql 已退出第三方序列（2026-12-14 平台托管定案）：thirdParty=false、
+    /// run_cmd 指向安装目录 mysqld + 平台 my.ini，由平台进程管理器启停。
     #[test]
     fn builtin_contains_third_party_dependencies() {
         let defs = builtin();
-        for id in ["vernemq", "minio", "mysql", "redis", "greptime"] {
+        for id in ["vernemq", "minio", "redis", "greptime"] {
             let d = defs
                 .iter()
                 .find(|d| d.id == id)
@@ -560,6 +568,16 @@ mod tests {
                 "{id} 平台不托管启停"
             );
         }
+        // mysql：平台托管——run_cmd 走安装目录依赖链，不再注册 Windows 服务
+        let mysql = defs.iter().find(|d| d.id == "mysql").expect("mysql 必须内置");
+        assert!(!mysql.third_party, "mysql 已平台托管（thirdParty=false）");
+        assert!(
+            mysql.run_cmd.contains("bin/mysqld.exe")
+                && mysql.run_cmd.contains("--defaults-file="),
+            "mysql run_cmd 必须指向安装目录依赖链: {}",
+            mysql.run_cmd
+        );
+        assert!(mysql.run_cmd.split(' ').count() >= 2, "run_cmd 须带 --defaults-file 参数");
         for id in ["dfy-backend", "dfy-ui", "edge-conductor", "gateway-console"] {
             let d = defs.iter().find(|d| d.id == id).unwrap();
             assert!(!d.third_party, "{id} 是自研服务");

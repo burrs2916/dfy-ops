@@ -100,12 +100,6 @@ pub fn service_status(name: &str) -> Option<(u32, u32)> {
     imp::service_status(name)
 }
 
-/// SCM 服务失败事件日志（7000/7009/7031/7034 中含服务名的摘要行）。
-/// 仅 Windows；非 Windows 返回空。
-pub fn service_event_log_recent(name: &str, max: usize) -> Vec<String> {
-    imp::service_event_log_recent(name, max)
-}
-
 /// 服务真实启动命令（QueryServiceConfig → lpBinaryPathName，含 --defaults-file）。
 /// 仅 Windows；非 Windows 返回 None。
 pub fn service_config_path(name: &str) -> Option<String> {
@@ -378,134 +372,6 @@ mod imp {
         }
     }
 
-    /// 读取 System 事件日志中 SCM 的服务失败事件（7000=启动失败、7009=超时、
-    /// 7031=意外终止、7034=反复崩溃），过滤包含服务名的最近 max 条。
-    /// 这是 SCM「进程已退出」时 Windows 侧的第一现场——退出码之外唯一权威
-    /// 诊断源。纯 Rust wevtapi（EvtQuery/EvtNext/EvtRender），不经 wevtutil。
-    /// 返回形如 "[2026-12-14T02:05:56Z] MySQL80 …错误文本" 的摘要行。
-    pub fn service_event_log_recent(name: &str, max: usize) -> Vec<String> {
-        use windows_sys::Win32::System::EventLog::{
-            EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection,
-            EvtQueryTolerateQueryErrors, EvtRender, EvtRenderEventXml,
-        };
-        // windows-sys 0.52 未导出 EvtQueryXPath（=4，EvtQuery 的 XPath 标志）
-        const EVT_QUERY_XPATH: u32 = 4;
-        const EVTX_MAX: usize = 20;
-        let lower_name = name.to_lowercase();
-        let channel = wide("System");
-        let xpath =
-            wide("Event/System[EventID=7000 or EventID=7009 or EventID=7031 or EventID=7034]");
-        unsafe {
-            // 反向遍历（最新在前）+ 容忍查询错误（EVT_HANDLE 在 0.52 为 isize）
-            let q = EvtQuery(
-                0,
-                channel.as_ptr(),
-                xpath.as_ptr(),
-                EvtQueryChannelPath
-                    | EVT_QUERY_XPATH
-                    | EvtQueryReverseDirection
-                    | EvtQueryTolerateQueryErrors,
-            );
-            if q == 0 {
-                return Vec::new();
-            }
-            let mut handles = [0isize; EVTX_MAX];
-            let mut returned = 0u32;
-            let ok = EvtNext(
-                q,
-                EVTX_MAX as u32,
-                handles.as_mut_ptr(),
-                2000,
-                0,
-                &mut returned,
-            );
-            EvtClose(q);
-            if ok == 0 || returned == 0 {
-                return Vec::new();
-            }
-            let mut out: Vec<String> = Vec::new();
-            for h in handles.iter().take(returned as usize) {
-                let mut used = 0u32;
-                let mut _pc = 0u32;
-                // 首调取缓冲大小（buffer 传 null）
-                let _ = EvtRender(
-                    0,
-                    *h,
-                    EvtRenderEventXml,
-                    0,
-                    std::ptr::null_mut(),
-                    &mut used,
-                    &mut _pc,
-                );
-                if used == 0 {
-                    EvtClose(*h);
-                    continue;
-                }
-                let mut buf = vec![0u16; (used as usize / 2) + 1];
-                let r = EvtRender(
-                    0,
-                    *h,
-                    EvtRenderEventXml,
-                    (buf.len() * 2) as u32,
-                    buf.as_mut_ptr().cast(),
-                    &mut used,
-                    &mut _pc,
-                );
-                EvtClose(*h);
-                if r == 0 {
-                    continue;
-                }
-                let xml = String::from_utf16_lossy(&buf[..used as usize / 2]);
-                // 服务键名或显示名都可能出现——统一小写匹配
-                if !xml.to_lowercase().contains(&lower_name) {
-                    continue;
-                }
-                let time = xml_attr(&xml, "SystemTime");
-                let datas = xml_values(&xml, "Data").join(" | ");
-                out.push(format!("[{time}] {datas}"));
-                if out.len() >= max {
-                    break;
-                }
-            }
-            out
-        }
-    }
-
-    /// 事件 XML 中 attr="…" 属性值（SystemTime 等）。
-    fn xml_attr(xml: &str, attr: &str) -> String {
-        for q in ['"', '\''] {
-            let pat = format!("{attr}={q}");
-            if let Some(i) = xml.find(&pat) {
-                let rest = &xml[i + pat.len()..];
-                if let Some(end) = rest.find(q) {
-                    return rest[..end].to_string();
-                }
-            }
-        }
-        String::new()
-    }
-
-    /// 事件 XML 中 <tag …>value</tag> 的全部值（SCM 事件的 param1/param2…）。
-    fn xml_values(xml: &str, tag: &str) -> Vec<String> {
-        let open = format!("<{tag}");
-        let close = format!("</{tag}>");
-        let mut out = Vec::new();
-        let mut cursor = 0usize;
-        while let Some(i) = xml[cursor..].find(&open) {
-            let start = cursor + i;
-            let Some(gt) = xml[start..].find('>') else {
-                break;
-            };
-            let body_start = start + gt + 1;
-            let Some(end) = xml[body_start..].find(&close) else {
-                break;
-            };
-            out.push(xml[body_start..body_start + end].to_string());
-            cursor = body_start + end + close.len();
-        }
-        out
-    }
-
     /// 查询服务真实启动命令（QueryServiceConfig → lpBinaryPathName）。
     /// 这是 Windows 眼中该服务的实际启动方式——含 mysqld 的
     /// --defaults-file=...。2026-12-14 线上实证：按 registry 假设的安装目录
@@ -622,9 +488,6 @@ mod imp {
     }
     pub fn service_status(_name: &str) -> Option<(u32, u32)> {
         None
-    }
-    pub fn service_event_log_recent(_name: &str, _max: usize) -> Vec<String> {
-        Vec::new()
     }
     pub fn service_config_path(_name: &str) -> Option<String> {
         None

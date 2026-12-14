@@ -280,11 +280,14 @@ fn mysql_ini_path(home: &str) -> String {
 }
 
 /// my.ini 内容：路径统一用正斜杠（MySQL 兼容），datadir 指向 home/data。
+/// log-error 固定为 data/mysql.err：文件名不再跟随主机名——监控中心日志
+/// 入口稳定可枚举（2026-12-14 平台托管定案：平台进程管理器直接 spawn，
+/// mysqld 不再以 Windows 服务运行，正式错误日志必须落在我们声明的路径）。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn build_mysql_ini(home: &str) -> String {
     let h = home.replace('\\', "/");
     format!(
-        "[mysqld]\nbasedir={h}\ndatadir={h}/data\nport=3306\ncharacter-set-server=utf8mb4\ncollation-server=utf8mb4_unicode_ci\ndefault-storage-engine=INNODB\n"
+        "[mysqld]\nbasedir={h}\ndatadir={h}/data\nport=3306\nlog-error={h}/data/mysql.err\ncharacter-set-server=utf8mb4\ncollation-server=utf8mb4_unicode_ci\ndefault-storage-engine=INNODB\n"
     )
 }
 
@@ -2125,18 +2128,17 @@ fn configure_zip_target(target: &str, home: &str) -> Result<String, String> {
 /// 操作 + 平台进程管理器清残留——不再经 cmd 复合脚本/提权）。
 /// 语义与原复合脚本一致：停旧服务 → 清进程 → 等端口释放 → 删旧注册 →
 /// 安装服务 → 启动。
+/// mysql 例外（2026-12-14 平台托管定案）：只做「从 Windows 接管」四步清理，
+/// 不再 `mysqld --install`——启动走平台进程管理器（registry run_cmd），
+/// mysqld 第一现场（stdout/stderr）由内存环捕获，不再被 SCM 吞掉。
 #[cfg(target_os = "windows")]
 fn register_and_start(target: &str, home: &str) -> Result<(), String> {
     let (svc, _port) = service_spec(target).unwrap();
     let (image, install_cmd, args): (&str, Vec<String>, Option<Vec<String>>) = match target {
         "mysql" => (
             "mysqld.exe",
-            vec![
-                format!("{home}\\bin\\mysqld.exe"),
-                "--install".into(),
-                svc.into(),
-            ],
-            Some(vec![format!("--defaults-file={}", mysql_ini_path(home))]),
+            vec![],
+            None, // 不注册 Windows 服务：清理到第 4 步即返回（平台进程管理器托管）
         ),
         "redis" => (
             "redis-server.exe",
@@ -2171,7 +2173,19 @@ fn register_and_start(target: &str, home: &str) -> Result<(), String> {
     std::thread::sleep(std::time::Duration::from_secs(3));
     // 4. 删旧服务注册（原 sc delete；不存在忽略）
     let _ = crate::win_api::service_delete(svc);
-    // 5. 安装服务（mysqld/redis-server 自带 --install/--service-install，必须执行程序本身）
+    // mysql 到此为止：SCM 注册已清除，Windows 不再碰 mysqld——启动交给
+    // 平台进程管理器（registry run_cmd，装完由调用方 start_with_deps 拉起）
+    if target == "mysql" {
+        crate::debug_log::entry(
+            crate::debug_log::APP_SCOPE,
+            "INFO",
+            "install",
+            "mysql_detach_scm",
+            "MySQL 已从 Windows 服务注册脱钩（停旧服务+清进程+删注册），改由平台进程管理器托管",
+        );
+        return Ok(());
+    }
+    // 5. 安装服务（redis-server 自带 --service-install，必须执行程序本身）
     let program = install_cmd[0].clone();
     let mut c = crate::win_cmd::std_cmd(&program);
     c.args(&install_cmd[1..]);
@@ -2655,6 +2669,53 @@ async fn run_zip_install(
         state.patch(|j| j.stage = "install".into());
         if target == "nginx" {
             state.log("nginx 无需注册为 Windows 服务，将由平台进程管理器直接托管启停");
+        } else if target == "mysql" {
+            // 平台托管定案（2026-12-14）：不注册 Windows 服务——register_and_start
+            // 只做「从 Windows 接管」清理（停旧服务/清进程/删注册），启动走
+            // 平台进程管理器（registry run_cmd = 安装目录 mysqld + 我们的 my.ini）。
+            // mysqld 启动失败的第一现场由 stdout 内存环捕获，不再被 SCM 吞掉。
+            state.log("MySQL 由平台进程管理器直接托管（不注册 Windows 服务）：清理历史服务注册…");
+            let reg = {
+                let home = home.clone();
+                tokio::task::spawn_blocking(move || register_and_start("mysql", &home)).await
+            };
+            if let Ok(Err(e)) = &reg {
+                finish(state, env_cache, false, format!("MySQL 接管清理失败：{e}")).await;
+                return;
+            }
+            if reg.is_err() {
+                finish(
+                    state,
+                    env_cache,
+                    false,
+                    "MySQL 接管清理任务异常".to_string(),
+                )
+                .await;
+                return;
+            }
+            state.log(format!(
+                "已清理历史 Windows 服务注册（{svc}），正在启动 MySQL（平台进程管理器，安装目录 {install_dir}）…"
+            ));
+            let results = crate::ops::orchestrator::start_with_deps(&procs, &registry, "mysql");
+            let ok = results.iter().all(|r| r.ok);
+            for r in &results {
+                if !r.ok {
+                    state.log(format!(
+                        "MySQL 启动失败：{}（错误输出已随消息带回——mysqld 第一现场不再被吞）",
+                        r.error.clone().unwrap_or_default()
+                    ));
+                }
+            }
+            if !ok {
+                let err = results
+                    .iter()
+                    .find(|r| !r.ok)
+                    .and_then(|r| r.error.clone())
+                    .unwrap_or_default();
+                finish(state, env_cache, false, format!("MySQL 启动失败：{err}")).await;
+                return;
+            }
+            state.log("MySQL 已启动（平台进程管理器托管，数据目录在安装目录内）");
         } else {
             state.log(format!(
                 "正在注册并启动 Windows 服务 {svc}… 请在 UAC 弹窗中点击「是」…"
@@ -3086,8 +3147,10 @@ async fn run_zip_install(
             if ok { "已监听" } else { "45s 内未监听" },
             if ok {
                 "服务就绪".to_string()
+            } else if target == "mysql" {
+                format!("检查平台安装目录 {install_dir}（my.ini/datadir/bin）与 data/mysql.err 错误日志")
             } else {
-                format!("检查 Windows 服务 {svc} 状态与 datadir 内 *.err 错误日志")
+                format!("检查服务 {svc} 状态")
             }
         ),
     );
@@ -3099,7 +3162,13 @@ async fn run_zip_install(
             state,
             env_cache,
             false,
-            format!("服务已注册但端口 {port} 未监听，请到 Windows 服务管理器检查 {svc} 启动状态或查看 MySQL 错误日志（datadir 内 *.err）"),
+            if target == "mysql" {
+                format!(
+                    "MySQL 端口 {port} 未监听——启动失败原因已带 stdout/stderr 捕获，请查看上方任务日志与 {install_dir}\\data\\mysql.err"
+                )
+            } else {
+                format!("服务已注册但端口 {port} 未监听，请检查 {svc} 启动状态")
+            },
         )
         .await;
     }
@@ -3121,6 +3190,8 @@ mod tests {
         assert!(ini.contains("basedir=C:/services/mysql"));
         assert!(ini.contains("datadir=C:/services/mysql/data"));
         assert!(ini.contains("port=3306"));
+        // 平台托管：正式错误日志固定名——监控中心入口稳定可枚举
+        assert!(ini.contains("log-error=C:/services/mysql/data/mysql.err"));
         assert!(!ini.contains('\\'), "my.ini 路径不应含反斜杠: {ini}");
 
         assert_eq!(build_redis_conf(), "port 6379\nbind 0.0.0.0\n");

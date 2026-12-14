@@ -142,6 +142,31 @@ fn wait_ready(
     }
 }
 
+/// 该服务当前是否可由平台 spawn：第三方依赖 / 无 run_cmd 直接排除；
+/// run_cmd 主程序是绝对路径时要求文件存在——mysql 未安装时绝不进启动链，
+/// 否则 prepare_start 的端口清场会误杀 3306 上的外来 MySQL（2026-12-14
+/// 平台托管定案：平台只在自装实例上行使管辖权）。
+fn spawnable(def: &ServiceDef) -> bool {
+    if def.third_party || def.run_cmd.is_empty() {
+        return false;
+    }
+    // 自包含主程序解析（split_program_args 是 windows 专属）：{java} 占位符 →
+    // 托管 JDK；首段取引号内或首个空格前
+    let resolved = crate::ops::process::resolve_java_placeholder(&def.run_cmd)
+        .trim()
+        .to_string();
+    let prog = if let Some(rest) = resolved.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(&resolved).to_string()
+    } else {
+        resolved.split(' ').next().unwrap_or(&resolved).to_string()
+    };
+    if std::path::Path::new(&prog).is_absolute() {
+        std::path::Path::new(&prog).is_file()
+    } else {
+        true
+    }
+}
+
 /// 按依赖拓扑排序返回启动顺序（被依赖者在前）。检测到环则返回 Err。
 pub fn start_order(defs: &[ServiceDef]) -> Result<Vec<String>, String> {
     let mut indeg: HashMap<&str, usize> = HashMap::new();
@@ -215,8 +240,8 @@ fn act_all(
             let def = defs.iter().find(|d| d.id == id)?;
             // 第三方依赖不归平台托管（由系统服务/容器运行时管理），启停一律跳过；
             // 静态托管（dfy-ui）无进程可启停，且 stop_deep 按端口兜底会把宿主
-            // nginx 杀掉，同样跳过
-            if def.third_party || def.static_site {
+            // nginx 杀掉，同样跳过；主程序不存在（未安装）同样跳过——见 spawnable
+            if def.static_site || !spawnable(def) {
                 return None;
             }
             // 停止不按 is_running 预过滤：它只认平台句柄，外部拉起的实例会被
@@ -226,6 +251,14 @@ fn act_all(
                 prepare_start(def);
                 procs.start(&id, &def.install_dir, &def.run_cmd)
             } else {
+                // mysql 先试优雅停止（InnoDB 清理，避免下次启动走崩溃恢复），
+                // 没成（工具缺失/凭据变更/超时）再由 stop_deep 强杀兜底
+                if def.id == "mysql" {
+                    let _ = crate::ops::mysql_hosting::graceful_stop_sync(
+                        &def.install_dir,
+                        &Default::default(),
+                    );
+                }
                 // stop_deep：全部停止时对「外部拉起/句柄丢失」的服务按端口兜底强杀
                 procs.stop_deep(&id, &def.ports)
             };
@@ -251,7 +284,7 @@ fn act_all(
 pub fn start_all(procs: &ProcManager, defs: &[ServiceDef]) -> Vec<ActionResult> {
     let daemon_ids: HashSet<&str> = defs
         .iter()
-        .filter(|d| d.is_daemon && !d.third_party && !d.static_site)
+        .filter(|d| d.is_daemon && spawnable(d))
         .map(|d| d.id.as_str())
         .collect();
     match start_order(defs) {
@@ -388,7 +421,9 @@ pub fn start_with_deps(procs: &ProcManager, defs: &[ServiceDef], id: &str) -> Ve
                     let def = defs.iter().find(|d| d.id == sid)?;
                     // 第三方依赖（如 edge-conductor 依赖的 vernemq/minio）：不托管，
                     // 跳过启动但不算失败——其运行由系统服务/容器运行时负责。
-                    if def.third_party {
+                    // 主程序不存在（未安装，如 mysql 未装）同样跳过：spawnable
+                    // 守卫防止 prepare_start 误杀声明端口上的外来占用者。
+                    if !spawnable(def) {
                         return None;
                     }
                     let result = if !procs.is_running(&sid) {

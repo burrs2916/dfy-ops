@@ -12,6 +12,7 @@ pub mod health;
 pub mod log_janitor;
 pub mod logs;
 pub mod mysql_credential;
+pub mod mysql_hosting;
 pub mod nginx_config;
 pub mod orchestrator;
 pub mod process;
