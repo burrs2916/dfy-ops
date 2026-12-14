@@ -584,23 +584,34 @@ pub(crate) async fn probe_target(state: &AppState, target: &str) -> (bool, bool,
         // service_running：端口判定的目标看端口，其余看进程镜像（dfy-ui 静态目录恒 false）
         return (dir_exists && key_file_exists, dir_exists, proc_running);
     }
-    // mysql/redis：查 Windows 服务 + 目录 + mysql MSI 兜底
+    // mysql：平台托管（2026-12-14 定案）——不注册 Windows 服务，安装判定与
+    // nginx 同款：install_dir + mysqld.exe 探测链（安装记录/规范 bin/嵌套兜底）。
+    // 旧判定 service_exists("MySQL80") 在 SCM 脱钩后恒 false——目录和数据都在
+    // 却被误判「残留目录」。MSI 外部安装兜底保留；运行态 = mysqld 进程/3306。
+    if target == "mysql" {
+        let dir = install_dir.clone();
+        let (mysqld_ok, dir_exists, running) = blocking(move || {
+            let dir_ok = std::path::Path::new(&dir).is_dir();
+            let exe_ok = crate::ops::mysql_hosting::mysqld_exe(&dir).is_some();
+            (exe_ok, dir_ok, crate::ops::mysql_hosting::mysqld_running())
+        })
+        .await;
+        let msi = !blocking(crate::ops::env_repair::mysql_msi_entries)
+            .await
+            .is_empty();
+        return (mysqld_ok || msi, dir_exists, running);
+    }
+    // redis：查 Windows 服务 + 目录
     let Some((svc, _)) = crate::ops::env_repair::service_spec(target) else {
         return (false, false, false);
     };
-    let msi = target == "mysql";
-    let (svc_exists, dir_exists, msi_installed, running) = blocking(move || {
+    let (svc_exists, dir_exists, running) = blocking(move || {
         let exists = crate::ops::env_repair::service_exists(svc);
         let running = exists && crate::ops::env_repair::service_running(svc);
-        (
-            exists,
-            std::path::Path::new(&install_dir).is_dir(),
-            msi && !crate::ops::env_repair::mysql_msi_entries().is_empty(),
-            running,
-        )
+        (exists, std::path::Path::new(&install_dir).is_dir(), running)
     })
     .await;
-    (svc_exists || msi_installed, dir_exists, running)
+    (svc_exists, dir_exists, running)
 }
 
 /// GET /api/env/repair/uninstall/status —— 可探测组件的安装痕迹探测。
