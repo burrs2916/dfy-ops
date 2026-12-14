@@ -157,7 +157,18 @@ export default function RepairCenter({
       if (repairRunning) return;
       if (t === "dfy-backend") setBackendCfgOpen(true);
       else if (t === "greptime") onRepair("edge-conductor");
-      else onRepair(t);
+      else if (t === "mysql") {
+        // 数据保留明示（2026-12-14 用户定案）：重装 ≠ 清数据——已有安装目录时
+        // 程序更新、数据保留复用；卸载时明确勾选删数据才会清
+        const confirmed = window.confirm(
+          "即将安装/重装 MySQL：\n\n" +
+            "· 目录已存在时为重装——程序更新，业务数据保留复用（不重新初始化）\n" +
+            "· 需要清空数据请先「卸载」并勾选「同时删除程序与数据目录」\n\n" +
+            "确认继续？",
+        );
+        if (!confirmed) return;
+        onRepair(t);
+      } else onRepair(t);
     },
     [onRepair, repairRunning],
   );

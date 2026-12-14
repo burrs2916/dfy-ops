@@ -2017,7 +2017,11 @@ fn configure_zip_target(target: &str, home: &str) -> Result<String, String> {
             // 卸载保留数据 → 重装复用：datadir 已初始化（含系统库）直接跳过，
             // 再跑 --initialize-insecure 会因目录非空而失败
             if mysql_data_initialized(home) {
-                return Ok("检测到已有数据目录，跳过初始化（复用现有数据）".into());
+                return Ok(
+                    "检测到已有数据目录——本次重装保留全部业务数据（不重新初始化，重启即可用原库）。\
+                     如需清空重来：先卸载并勾选「同时删除程序与数据目录」"
+                        .into(),
+                );
             }
             let mysqld = format!("{home}\\bin\\mysqld.exe");
             let out = crate::win_cmd::std_cmd(&mysqld)
