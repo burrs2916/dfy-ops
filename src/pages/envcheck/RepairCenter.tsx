@@ -571,7 +571,8 @@ export default function RepairCenter({
         <Stack direction="row" spacing={1} alignItems="center" sx={{ minWidth: 0 }}>
           <Chip size="small" color="warning" label="残留目录" />
           <Typography variant="caption" sx={{ fontFamily: MONO_STACK, color: "text.secondary", wordBreak: "break-all" }}>
-            {st.installDir}（未注册服务，可清理后重装）
+            {st.installDir}
+            （{st.target === "mysql" ? "未找到可用的 mysqld.exe（数据目录保留），可重装恢复——重装不清理数据" : "未注册服务，可清理后重装"}）
           </Typography>
         </Stack>
       );
