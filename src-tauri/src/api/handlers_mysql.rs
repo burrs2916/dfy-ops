@@ -16,13 +16,22 @@ use super::server::AppState;
 use crate::ops::mysql_credential::{self, MysqlCredential};
 
 /// MySQL 客户端工具候选路径（按优先级，与 zip 安装管线 locate_home 同口径）：
-/// 平台目录顶层 bin → 一层嵌套 bin（zip 带顶层目录 mysql-8.x-winx64 时主目录
-/// 在嵌套层）→ MySQL Installer 常见安装位 → PATH。exe 传 "mysql.exe" /
-/// "mysqldump.exe"。PATH 条目（不含路径分隔符）以 --version 实跑验证。
+/// 安装期落盘记录（mysql-home.txt 推导 bin）→ 平台目录顶层 bin → 一层嵌套 bin
+///（zip 带顶层目录 mysql-8.x-winx64 时主目录在嵌套层）→ MySQL Installer 常见
+/// 安装位 → PATH。exe 传 "mysql.exe" / "mysqldump.exe"。PATH 条目（不含路径
+/// 分隔符）以 --version 实跑验证。2026-12-14 用户定案：安装与运维路径必须
+/// 贯穿——记录优先，禁止运维期硬编码假设。
 fn tool_candidates(registry_dir: &str, exe: &str) -> Vec<String> {
     let bin = |base: &std::path::Path| base.join("bin").join(exe).to_string_lossy().to_string();
     let root = std::path::Path::new(registry_dir);
-    let mut out = vec![bin(root)];
+    let mut out = Vec::new();
+    // 安装记录优先：mysqld.exe 同目录下找客户端工具
+    if let Some(dir) = crate::ops::mysql_hosting::mysqld_exe(registry_dir)
+        .and_then(|p| std::path::Path::new(&p).parent().map(|d| d.to_path_buf()))
+    {
+        out.push(dir.join(exe).to_string_lossy().to_string());
+    }
+    out.push(bin(root));
     if let Ok(entries) = std::fs::read_dir(root) {
         for e in entries.flatten() {
             let p = e.path();

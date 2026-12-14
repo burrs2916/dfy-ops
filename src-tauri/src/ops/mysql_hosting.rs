@@ -60,6 +60,66 @@ pub fn mysqld_exe(install_dir: &str) -> Option<String> {
     None
 }
 
+/// 由探测到的 mysqld 路径推导安装主目录（home）：mysqld 在 {home}\bin 下。
+pub fn home_dir(install_dir: &str) -> Option<String> {
+    let mysqld = mysqld_exe(install_dir)?;
+    std::path::Path::new(&mysqld)
+        .parent()? // bin
+        .parent()? // home
+        .to_str()
+        .map(|s| s.to_string())
+}
+
+/// my.ini 探测链（与 mysqld 同口径，禁止硬编码假设）：
+/// ① home（mysqld 同目录上两级）/my.ini——安装期 configure_zip_target 写入处
+/// ② install_dir/my.ini——拍平归一后与 home 重合，旧记录失效时兜底
+pub fn my_ini_path(install_dir: &str) -> Option<String> {
+    let root = install_dir.trim_end_matches(['/', '\\']);
+    if let Some(home) = home_dir(install_dir) {
+        let cand = std::path::Path::new(&home).join("my.ini");
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().to_string());
+        }
+    }
+    let cand = std::path::Path::new(root).join("my.ini");
+    if cand.is_file() {
+        return Some(cand.to_string_lossy().to_string());
+    }
+    None
+}
+
+/// data 目录候选（监控中心日志入口/诊断 err 尾部共用）：
+/// ① home/data——安装记录推导（嵌套布局 data 随 home 走）
+/// ② install_dir/data——registry 目录声明
+/// ③ 一层子目录 */data——旧嵌套布局兜底
+/// 去重保序，全部落空返回空。
+pub fn data_dirs(install_dir: &str) -> Vec<String> {
+    let root = install_dir.trim_end_matches(['/', '\\']);
+    let mut out: Vec<String> = Vec::new();
+    let push = |p: std::path::PathBuf, out: &mut Vec<String>| {
+        let s = p.to_string_lossy().to_string();
+        if p.is_dir() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    if let Some(home) = home_dir(install_dir) {
+        push(std::path::Path::new(&home).join("data"), &mut out);
+    }
+    push(std::path::Path::new(root).join("data"), &mut out);
+    if let Ok(rd) = std::fs::read_dir(root) {
+        let mut subs: Vec<_> = rd
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.path())
+            .collect();
+        subs.sort();
+        for sub in subs {
+            push(sub.join("data"), &mut out);
+        }
+    }
+    out
+}
+
 /// 从 Windows 服务注册脱钩（幂等）：服务存在则停旧 + 删注册。
 /// 平台托管后 SCM 对 mysqld 没有任何管辖权——删干净，避免 Windows 服务
 /// 恢复策略在强杀后把 mysqld 拉回来（线上实证过「停了又活」）。
@@ -100,16 +160,18 @@ pub fn detach_windows_service() {
 /// 不经此占位符链，直接用 def.run_cmd 原文）。
 pub const DEFAULT_INSTALL_DIR: &str = "C:/services/mysql";
 
-/// {mysqld} 占位符解析（与 {java} 同机制）：替换为探测链找到的真实
-/// mysqld.exe 路径。找不到时回退规范路径——spawnable 守卫会判文件不存在
-/// 而跳过依赖链（不误杀 3306），显式启动的清晰报错由 start_sync 前置检查负责。
+/// {mysqld}/{mysqlini} 占位符解析（与 {java} 同机制）：替换为探测链找到的
+/// 真实 mysqld.exe / my.ini 路径。找不到时回退规范路径——spawnable 守卫会判
+/// 文件不存在而跳过依赖链（不误杀 3306），显式启动的清晰报错由 start_sync
+/// 前置检查负责。
 pub fn resolve_mysqld_placeholder(cmd: &str) -> String {
-    if !cmd.contains("{mysqld}") {
+    if !cmd.contains("{mysqld}") && !cmd.contains("{mysqlini}") {
         return cmd.to_string();
     }
-    let real = mysqld_exe(DEFAULT_INSTALL_DIR)
-        .unwrap_or_else(|| format!("{DEFAULT_INSTALL_DIR}\\bin\\mysqld.exe"));
-    cmd.replace("{mysqld}", &real)
+    let root = DEFAULT_INSTALL_DIR;
+    let mysqld = mysqld_exe(root).unwrap_or_else(|| format!("{root}\\bin\\mysqld.exe"));
+    let ini = my_ini_path(root).unwrap_or_else(|| format!("{root}\\my.ini"));
+    cmd.replace("{mysqld}", &mysqld).replace("{mysqlini}", &ini)
 }
 
 /// mysqld 是否在跑：进程映像优先（平台/外部实例都算），3306 端口兜底

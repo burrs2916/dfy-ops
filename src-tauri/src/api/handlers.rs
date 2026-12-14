@@ -1029,7 +1029,19 @@ pub async fn log_files(State(state): State<Arc<AppState>>) -> Json<serde_json::V
             // 2026-11-04 用户定案：远程服务不进监控中心，只运维本地）
             .filter(|d| !d.log_paths.is_empty())
             .map(|d| {
-                let files = decl_log_files(&d.log_paths);
+                // 目录声明按 registry 硬编码假设写的服务（mysql data 目录），
+                // 实际布局由安装期决定（MySQL zip 顶层版本目录会把 data 埋进
+                // mysql-x.y.z-winx64/data）——用安装记录探测链补候选目录，
+                // 2026-12-14 用户定案：安装与运维路径必须贯穿
+                let mut paths = d.log_paths.clone();
+                if d.id == "mysql" {
+                    for dd in crate::ops::mysql_hosting::data_dirs(&d.install_dir) {
+                        if !paths.contains(&dd) {
+                            paths.push(dd);
+                        }
+                    }
+                }
+                let files = decl_log_files(&paths);
                 service_log_entry(
                     &d.id,
                     &d.name,

@@ -832,9 +832,18 @@ fn mysql_error_log_tail(state: &AppState) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let install = registry_install_dir(state, "mysql");
     let mut data_dirs: Vec<std::path::PathBuf> = Vec::new();
-    let base = std::path::Path::new(&install).to_path_buf();
+    // 安装记录探测链优先（2026-12-14 用户定案：安装与运维路径必须贯穿）：
+    // mysql-home.txt/规范 bin/嵌套兜底 → home/data + install/data + */data
+    for dd in crate::ops::mysql_hosting::data_dirs(&install) {
+        data_dirs.push(std::path::PathBuf::from(dd));
+    }
+    if let Some(ini) = crate::ops::mysql_hosting::my_ini_path(&install) {
+        let ini_path = std::path::PathBuf::from(&ini);
+        let ini_base = ini_path.parent().map(|p| p.to_path_buf());
+        push_datadirs_from_ini(&ini, ini_base.as_deref(), &mut data_dirs);
+    }
     if !install.is_empty() {
-        data_dirs.push(base.join("data"));
+        let base = std::path::Path::new(&install).to_path_buf();
         // datadir 兜底：registry 路径下的 my.ini（自定义安装/迁移时可能指到别处）
         push_datadirs_from_ini(
             &base.join("my.ini").to_string_lossy(),
@@ -858,6 +867,7 @@ fn mysql_error_log_tail(state: &AppState) -> String {
     }
     // 最后兜底：安装根下两层内搜 *.err（数据目录命名无法穷举）
     if !install.is_empty() {
+        let base = std::path::Path::new(&install).to_path_buf();
         if let Ok(rd) = std::fs::read_dir(&base) {
             for e in rd.flatten() {
                 let p = e.path();
@@ -971,26 +981,26 @@ pub(crate) fn service_error_detail(
             let run_cmd = def.as_ref().map(|d| d.run_cmd.clone()).unwrap_or_default();
             sections.push_str("\n—— 平台启动配置（安装目录依赖链）——");
             sections.push_str(&format!("\n安装目录 = {install}"));
-            sections.push_str(&format!("\n启动命令 = {run_cmd}"));
+            sections.push_str(&format!(
+                "\n启动命令 = {}",
+                crate::ops::mysql_hosting::resolve_mysqld_placeholder(&run_cmd)
+            ));
             if !install.is_empty() {
-                let ini = format!("{}\\my.ini", install.trim_end_matches(['/', '\\']));
-                let exe = format!("{}\\bin\\mysqld.exe", install.trim_end_matches(['/', '\\']));
-                sections.push_str(&format!(
-                    "\nmy.ini = {ini}（{}）",
-                    if std::path::Path::new(&ini).is_file() {
-                        "存在"
-                    } else {
-                        "缺失——重装可重建"
-                    }
-                ));
-                sections.push_str(&format!(
-                    "\nbin/mysqld.exe = {}",
-                    if std::path::Path::new(&exe).is_file() {
-                        "存在"
-                    } else {
-                        "缺失（未安装或目录不完整）"
-                    }
-                ));
+                // my.ini/mysqld 走探测链展示真实位置（安装记录 → 规范 bin →
+                // 嵌套兜底）——禁用硬编码假设（2026-12-14 用户定案）
+                let ini = crate::ops::mysql_hosting::my_ini_path(&install);
+                sections.push_str(&match ini {
+                    Some(p) => format!("\nmy.ini = {p}（存在）"),
+                    None => format!(
+                        "\nmy.ini = 缺失（探测链已试 {install}\\my.ini 及安装记录推导目录）——重装可重建"
+                    ),
+                });
+                let exe = crate::ops::mysql_hosting::mysqld_exe(&install);
+                sections.push_str(&match exe {
+                    Some(p) => format!("\nmysqld.exe = {p}（存在）"),
+                    None => "\nmysqld.exe = 未找到（已探测安装记录、安装根 bin、嵌套子目录 bin）"
+                        .to_string(),
+                });
             }
             // ② spawn 输出尾部：stdout/stderr 内存环——mysqld 秒退的原因就在这
             let dir2 = install.clone();
@@ -1686,7 +1696,7 @@ pub async fn service_action(
                     &format!("手动{action_label}成功（平台托管通道，运行={running}）"),
                 );
                 let msg = if started {
-                    "MySQL 已启动（平台托管，数据目录在 C:/services/mysql 内）"
+                    "MySQL 已启动（平台托管，数据目录随安装记录定位，见「服务启动配置」诊断段）"
                 } else {
                     "MySQL 已停止"
                 };

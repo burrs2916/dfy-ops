@@ -363,13 +363,12 @@ fn builtin() -> Vec<ServiceDef> {
             java_major: None,
             install_dir: "C:/services/mysql".into(),
             build_cmd: None,
-            // 平台托管启动链：{mysqld} 占位符 → 安装期落盘记录（mysql-home.txt）
-            // / 规范 bin / 嵌套兜底探测出的真实 mysqld 路径。2026-12-14 用户定案
-            // 二次修正：MySQL zip 顶层带版本目录（mysql-x.y.z-winx64/），
-            // **安装时生成的路径必须贯穿到运维**——禁止硬编码 bin/mysqld.exe
+            // 平台托管启动链：{mysqld}/{mysqlini} 占位符 → 安装期落盘记录
+            // （mysql-home.txt）/ 规范 bin / 嵌套兜底探测出的真实路径。2026-12-14
+            // 用户定案二次修正：MySQL zip 顶层带版本目录（mysql-x.y.z-winx64/），
+            // **安装时生成的路径必须贯穿到运维**——mysqld、my.ini 都禁止硬编码
             //（用户实证：实际在 mysql-8.0.46-winx64\bin，硬编码导致重启找错路径）。
-            run_cmd: "C:/services/mysql/{mysqld} --defaults-file=C:/services/mysql/my.ini"
-                .into(),
+            run_cmd: "C:/services/mysql/{mysqld} --defaults-file={mysqlini}".into(),
             ports: vec![3306],
             process_names: vec!["mysqld".into(), "mysqld.exe".into()],
             product_names: vec![],
@@ -575,8 +574,9 @@ mod tests {
             .expect("mysql 必须内置");
         assert!(!mysql.third_party, "mysql 已平台托管（thirdParty=false）");
         assert!(
-            mysql.run_cmd.contains("{mysqld}") && mysql.run_cmd.contains("--defaults-file="),
-            "mysql run_cmd 必须用 {{mysqld}} 占位符（真实路径安装期落盘、运维期探测解析）: {}",
+            mysql.run_cmd.contains("{mysqld}")
+                && mysql.run_cmd.contains("{mysqlini}"),
+            "mysql run_cmd 必须用 {{mysqld}}/{{mysqlini}} 占位符（真实路径安装期落盘、运维期探测解析）: {}",
             mysql.run_cmd
         );
         assert!(

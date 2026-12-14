@@ -1425,7 +1425,15 @@ pub(crate) fn mysqldump_candidates(install_dir: &str) -> Vec<String> {
             .to_string()
     };
     let root = std::path::Path::new(install_dir);
-    let mut out = vec![bin(root)];
+    let mut out = Vec::new();
+    // 安装记录优先（2026-12-14 用户定案：安装与运维路径必须贯穿）——
+    // mysqld.exe 同目录下的 mysqldump.exe 即真实客户端位
+    if let Some(dir) = crate::ops::mysql_hosting::mysqld_exe(install_dir)
+        .and_then(|p| std::path::Path::new(&p).parent().map(|d| d.to_path_buf()))
+    {
+        out.push(dir.join("mysqldump.exe").to_string_lossy().to_string());
+    }
+    out.push(bin(root));
     if let Ok(entries) = std::fs::read_dir(root) {
         for e in entries.flatten() {
             let p = e.path();
