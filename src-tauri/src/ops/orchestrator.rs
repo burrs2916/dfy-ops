@@ -78,17 +78,38 @@ fn wait_ready(
     );
     let mut next_progress = READY_PROGRESS_SECS;
     loop {
-        if probe_ports
+        let port_ready = probe_ports
             .iter()
-            .all(|p| health::check_tcp("127.0.0.1", *p, 800))
-        {
+            .all(|p| health::check_tcp("127.0.0.1", *p, 800));
+        // 就绪 = 端口就绪 **且平台进程存活**。端口就绪但平台进程已死 = 端口被
+        // 外部实例占用（2026-12-14 用户实证：残留 mysqld 占 3306，平台 mysqld
+        // spawn 失败，wait_ready 被外部端口骗过误报「启动成功」）——立刻失败
+        // 并带退出码 + 输出尾部，绝不冒充成功。
+        if port_ready && !procs.is_running(id) {
+            let code = procs
+                .last_exit_code(id)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "未知".into());
+            let tail = ProcManager::spawn_log_tail(id, &def.install_dir, 40).join(" | ");
+            crate::debug_log::entry(
+                crate::ops::process::PROC_SCOPE,
+                "ERROR",
+                "wait_ready",
+                "port_hijack",
+                &format!("id={id} 端口 {ports} 有监听但平台进程不在（exit={code}）——端口被外部实例占用或进程秒退；输出尾部：{tail}"),
+            );
+            return Err(format!(
+                "启动失败：端口 {ports} 已被占用但平台进程不在（exit={code}）——端口上有外部实例（残留/外部 MySQL）或进程秒退。进程输出尾部：{tail}",
+            ));
+        }
+        if port_ready {
             crate::debug_log::entry(
                 crate::ops::process::PROC_SCOPE,
                 "INFO",
                 "wait_ready",
                 "ready",
                 &format!(
-                    "id={id} 端口 {ports} 已就绪，等待耗时={:?}",
+                    "id={id} 端口 {ports} 已就绪且平台进程存活，等待耗时={:?}",
                     start.elapsed()
                 ),
             );

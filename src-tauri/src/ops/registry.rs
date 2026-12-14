@@ -364,11 +364,11 @@ fn builtin() -> Vec<ServiceDef> {
             install_dir: "C:/services/mysql".into(),
             build_cmd: None,
             // 平台托管启动链：{mysqld}/{mysqlini} 占位符 → 安装期落盘记录
-            // （mysql-home.txt）/ 规范 bin / 嵌套兜底探测出的真实路径。2026-12-14
-            // 用户定案二次修正：MySQL zip 顶层带版本目录（mysql-x.y.z-winx64/），
-            // **安装时生成的路径必须贯穿到运维**——mysqld、my.ini 都禁止硬编码
-            //（用户实证：实际在 mysql-8.0.46-winx64\bin，硬编码导致重启找错路径）。
-            run_cmd: "C:/services/mysql/{mysqld} --defaults-file={mysqlini}".into(),
+            // （mysql-home.txt）/ 规范 bin / 嵌套兜底探测出的**绝对路径**。
+            // 2026-12-14 用户实证二次修正：占位符解析结果是完整绝对路径，
+            // run_cmd 里绝不能再拼 C:/services/mysql/ 前缀——否则 spawn 命令
+            // 变成 C:/services/mysql/C:/services/mysql\... 双重前缀，路径无效。
+            run_cmd: "{mysqld} --defaults-file={mysqlini}".into(),
             ports: vec![3306],
             process_names: vec!["mysqld".into(), "mysqld.exe".into()],
             product_names: vec![],
