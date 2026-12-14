@@ -368,7 +368,10 @@ fn builtin() -> Vec<ServiceDef> {
             process_names: vec!["mysqld".into(), "mysqld.exe".into()],
             product_names: vec![],
             health_url: None,
-            log_paths: vec![],
+            // MySQL 错误日志：data/*.err（主机名命名、无法预先固定文件名）——
+            // 目录声明 + 监控中心枚举 *.err（2026-12-14 用户定案：MySQL 日志
+            // 必须进监控中心可观察）。janitor 对目录声明不轮转不清理，安全。
+            log_paths: vec!["C:/services/mysql/data".into()],
             depends_on: vec![],
             is_daemon: true,
             third_party: true,

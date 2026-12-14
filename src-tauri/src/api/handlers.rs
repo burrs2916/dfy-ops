@@ -923,7 +923,11 @@ pub async fn service_logs(
                     pp.starts_with(lpb)
                         && pp
                             .file_name()
-                            .map(|n| crate::ops::logs::is_log_file_name(&n.to_string_lossy()))
+                            .map(|n| {
+                                let f = &n.to_string_lossy();
+                                // 目录声明放行 .log 与 .err（MySQL data/*.err）
+                                crate::ops::logs::is_log_file_name(f) || f.ends_with(".err")
+                            })
                             .unwrap_or(false)
                 } else {
                     lpb == pp
@@ -961,7 +965,9 @@ fn decl_log_files(log_paths: &[String]) -> Vec<serde_json::Value> {
                 for e in rd.flatten() {
                     let ep = e.path();
                     let fname = e.file_name().to_string_lossy().to_string();
-                    if !crate::ops::logs::is_log_file_name(&fname) {
+                    // *.err = 数据库错误日志（MySQL data/*.err，主机名命名）——
+                    // 与 .log 同等收录（2026-12-14 用户定案：MySQL 日志进监控中心）
+                    if !crate::ops::logs::is_log_file_name(&fname) && !fname.ends_with(".err") {
                         continue;
                     }
                     // platform-spawn.log（stdout 捕获）不进目录型声明清单：服务自身
@@ -973,8 +979,9 @@ fn decl_log_files(log_paths: &[String]) -> Vec<serde_json::Value> {
                     }
                     let mut m = log_file_meta(&ep);
                     // 带日期后缀的轮转文件按归档件展示：
-                    // 计入归档占用汇总与一键清理（与 logback 归档同待遇）
-                    if !fname.ends_with(".log") {
+                    // 计入归档占用汇总与一键清理（与 logback 归档同待遇）；
+                    // .err 是数据库主错误日志（同 .log 待遇），不标 derived
+                    if !fname.ends_with(".log") && !fname.ends_with(".err") {
                         m["derived"] = serde_json::Value::Bool(true);
                     }
                     files.push(m);
