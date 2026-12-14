@@ -175,13 +175,30 @@ pub fn start_sync(
     // 重启链上 detach 让用户看到「点重启把 MySQL 卸载了」。SCM 脱钩只属于
     // 安装接管（register_and_start），启停/重启一律不碰 Windows 服务注册。
     let results = crate::ops::orchestrator::start_with_deps(procs, defs, "mysql");
-    match results.iter().find(|r| !r.ok) {
-        Some(r) => Err(r
+    if let Some(r) = results.iter().find(|r| !r.ok) {
+        return Err(r
             .error
             .clone()
-            .unwrap_or_else(|| "启动失败：进程已退出".into())),
-        None => Ok(()),
+            .unwrap_or_else(|| "启动失败：进程已退出".into()));
     }
+    // 就绪 ≠ 存活（2026-12-14 用户实证「启动成功（运行=false）」）：mysqld 先监听
+    // 3306 再做 InnoDB 恢复，恢复失败会在端口就绪后立刻退出——wait_ready 看到
+    // 端口即返回成功，上层报「启动成功」运行却是 false。启动后停 3s 复核存活，
+    // 死了带 mysqld 输出尾部报失败（崩溃原因就在输出里）。
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    if !mysqld_running() {
+        let tail = crate::ops::process::ProcManager::spawn_log_tail("mysql", &def.install_dir, 30)
+            .join("\n");
+        let detail = if tail.is_empty() {
+            "无捕获输出（进程未由平台拉起或输出为空）".into()
+        } else {
+            format!("mysqld 输出尾部：\n{tail}")
+        };
+        return Err(format!(
+            "启动后进程随即退出（3306 曾短暂就绪）——多为数据目录/配置问题。{detail}"
+        ));
+    }
+    Ok(())
 }
 
 /// 平台托管停止（同步）。顺序：SCM 脱钩（历史注册存在时 SCM stop 本身就是
