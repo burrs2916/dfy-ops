@@ -2700,6 +2700,28 @@ async fn run_zip_install(
             state.log(format!(
                 "已清理历史 Windows 服务注册（{svc}），正在启动 MySQL（平台进程管理器，安装目录 {install_dir}）…"
             ));
+            // 路径贯穿（2026-12-14 用户定案）：安装期把真实 mysqld.exe 路径落盘
+            // 到 mysql-home.txt，运维/重启/优雅停止全部以这条记录为准——MySQL
+            // zip 顶层版本目录（mysql-x.y.z-winx64/）使 mysqld 实际位置只有
+            // 安装时才知道，禁止运维期硬编码假设
+            let record = format!("{install_dir}\\mysql-home.txt");
+            let real_mysqld = format!("{home}\\bin\\mysqld.exe");
+            if let Err(e) = std::fs::write(&record, format!("{real_mysqld}\n")) {
+                state.log(format!(
+                    "警告：安装路径记录写入失败（{record}）：{e}——运维期将回退目录探测"
+                ));
+            } else {
+                state.log(format!(
+                    "安装路径已记录：{real_mysqld}（mysql-home.txt，运维全程以此为准）"
+                ));
+                crate::debug_log::entry(
+                    crate::debug_log::APP_SCOPE,
+                    "INFO",
+                    "install",
+                    "mysql_home_record",
+                    &format!("target=mysql 真实路径落盘 {real_mysqld}"),
+                );
+            }
             let results = crate::ops::orchestrator::start_with_deps(&procs, &registry, "mysql");
             let ok = results.iter().all(|r| r.ok);
             for r in &results {

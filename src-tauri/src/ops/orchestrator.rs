@@ -150,11 +150,13 @@ fn spawnable(def: &ServiceDef) -> bool {
     if def.third_party || def.run_cmd.is_empty() {
         return false;
     }
-    // 自包含主程序解析（split_program_args 是 windows 专属）：{java} 占位符 →
-    // 托管 JDK；首段取引号内或首个空格前
-    let resolved = crate::ops::process::resolve_java_placeholder(&def.run_cmd)
-        .trim()
-        .to_string();
+    // 自包含主程序解析（split_program_args 是 windows 专属）：{java} → 托管 JDK、
+    // {mysqld} → 探测链真实路径；首段取引号内或首个空格前
+    let resolved = crate::ops::mysql_hosting::resolve_mysqld_placeholder(
+        &crate::ops::process::resolve_java_placeholder(&def.run_cmd),
+    )
+    .trim()
+    .to_string();
     let prog = if let Some(rest) = resolved.strip_prefix('"') {
         rest.split('"').next().unwrap_or(&resolved).to_string()
     } else {

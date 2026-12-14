@@ -268,7 +268,11 @@ impl ProcManager {
                 let _ = std::fs::rename(&cur, &prev);
             }
         }
-        let resolved = resolve_java_placeholder(run_cmd);
+        // 占位符解析链：{java} → 平台托管 JDK；{mysqld} → 探测链真实路径
+        //（安装落盘记录 → 规范 bin → 嵌套兜底，见 mysql_hosting::mysqld_exe）
+        let resolved = crate::ops::mysql_hosting::resolve_mysqld_placeholder(
+            &resolve_java_placeholder(run_cmd),
+        );
         // 新一次启动：清掉上一轮的内存捕获（只关心本次启动的输出）
         if let Some(map) = SPAWN_TAILS.get() {
             if let Ok(mut m) = map.lock() {

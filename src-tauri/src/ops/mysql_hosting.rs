@@ -16,6 +16,50 @@
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub const LEGACY_SERVICE: &str = "MySQL80";
 
+/// 安装期落盘的真实主目录记录（install_dir/mysql-home.txt，一行 mysqld.exe
+/// 绝对路径）。2026-12-14 用户定案：**安装时生成的路径必须贯穿到运维**——
+/// MySQL zip 顶层带版本目录（mysql-x.y.z-winx64/），mysqld 实际位置安装时
+/// 才知道；运维/重启一律以此记录为准，禁止硬编码假设。
+pub const HOME_RECORD: &str = "mysql-home.txt";
+
+/// mysqld.exe 真实路径探测链（按权威度）：
+/// ① install_dir/mysql-home.txt 安装期落盘记录（文件存在且路径有效才用）
+/// ② install_dir/bin/mysqld.exe（拍平归一后的规范布局）
+/// ③ install_dir 一层子目录 */bin/mysqld.exe（旧嵌套布局兜底）
+/// 全部落空返回 None（显式启动必须报错，不允许静默按假设路径跑）。
+pub fn mysqld_exe(install_dir: &str) -> Option<String> {
+    let root = install_dir.trim_end_matches(['/', '\\']);
+    // ① 安装期落盘记录
+    let record = std::path::Path::new(root).join(HOME_RECORD);
+    if let Ok(text) = std::fs::read_to_string(&record) {
+        let p = text.trim().to_string();
+        if !p.is_empty() && std::path::Path::new(&p).is_file() {
+            return Some(p);
+        }
+    }
+    // ② 规范布局
+    let canonical = format!("{root}\\bin\\mysqld.exe");
+    if std::path::Path::new(&canonical).is_file() {
+        return Some(canonical);
+    }
+    // ③ 旧嵌套布局兜底：一层子目录里的 bin/mysqld.exe
+    if let Ok(rd) = std::fs::read_dir(root) {
+        let mut subs: Vec<_> = rd
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.path())
+            .collect();
+        subs.sort();
+        for sub in subs {
+            let cand = sub.join("bin").join("mysqld.exe");
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().to_string());
+            }
+        }
+    }
+    None
+}
+
 /// 从 Windows 服务注册脱钩（幂等）：服务存在则停旧 + 删注册。
 /// 平台托管后 SCM 对 mysqld 没有任何管辖权——删干净，避免 Windows 服务
 /// 恢复策略在强杀后把 mysqld 拉回来（线上实证过「停了又活」）。
@@ -52,6 +96,22 @@ pub fn detach_windows_service() {
     {}
 }
 
+/// 平台内置 mysql 安装根（registry builtin 同值；DFY_OPS_SERVICES 覆盖场景
+/// 不经此占位符链，直接用 def.run_cmd 原文）。
+pub const DEFAULT_INSTALL_DIR: &str = "C:/services/mysql";
+
+/// {mysqld} 占位符解析（与 {java} 同机制）：替换为探测链找到的真实
+/// mysqld.exe 路径。找不到时回退规范路径——spawnable 守卫会判文件不存在
+/// 而跳过依赖链（不误杀 3306），显式启动的清晰报错由 start_sync 前置检查负责。
+pub fn resolve_mysqld_placeholder(cmd: &str) -> String {
+    if !cmd.contains("{mysqld}") {
+        return cmd.to_string();
+    }
+    let real = mysqld_exe(DEFAULT_INSTALL_DIR)
+        .unwrap_or_else(|| format!("{DEFAULT_INSTALL_DIR}\\bin\\mysqld.exe"));
+    cmd.replace("{mysqld}", &real)
+}
+
 /// mysqld 是否在跑：进程映像优先（平台/外部实例都算），3306 端口兜底
 ///（进程名不可见的极端场景）。
 pub fn mysqld_running() -> bool {
@@ -78,15 +138,13 @@ pub fn start_sync(
     let Some(def) = defs.iter().find(|d| d.id == "mysql") else {
         return Err("服务注册表缺少 mysql 定义".into());
     };
-    let exe = std::path::Path::new(&def.install_dir)
-        .join("bin")
-        .join("mysqld.exe");
-    if !exe.is_file() {
+    let mysqld = mysqld_exe(&def.install_dir);
+    let Some(_mysqld) = mysqld else {
         return Err(format!(
-            "MySQL 未安装或目录未归一（未找到 {}）——到「修复中心 → 安装维护」重装一次：安装管线会把版本子目录（mysql-x.y.z-winx64）拍平到安装根，mysqld/my.ini/datadir 全部归一",
-            exe.display()
+            "未找到 mysqld.exe（已探测：{install}\\mysql-home.txt 安装记录、{install}\\bin、{install}\\<子目录>\\bin）——请到「修复中心 → 安装维护」重装，安装管线会归一目录并落盘真实路径",
+            install = def.install_dir
         ));
-    }
+    };
     detach_windows_service();
     let results = crate::ops::orchestrator::start_with_deps(procs, defs, "mysql");
     match results.iter().find(|r| !r.ok) {
@@ -144,17 +202,26 @@ pub fn stop_sync(
     Err("停止超时（10s 内 mysqld 仍在运行）——可能有长事务在回滚，请稍后重试".into())
 }
 
-/// mysqladmin.exe 候选路径（优先级）：安装目录顶层 bin → 一层嵌套 bin
-/// （zip 解压布局差异）。全部不存在时返回空（优雅停止不可用，走强杀兜底）。
+/// mysqladmin.exe 候选路径：跟随 mysqld.exe 真实位置（同目录——安装记录/
+/// 规范布局/嵌套布局探测链），加上安装根 bin 兜底。全部不存在返回空
+///（优雅停止不可用，走强杀兜底）。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn mysqladmin_candidates(install_dir: &str) -> Vec<String> {
     let root = install_dir.trim_end_matches(['/', '\\']);
     let mut out = Vec::new();
+    if let Some(mysqld) = mysqld_exe(install_dir) {
+        if let Some(dir) = std::path::Path::new(&mysqld).parent() {
+            let cand = dir.join("mysqladmin.exe");
+            if cand.is_file() {
+                out.push(cand.to_string_lossy().to_string());
+            }
+        }
+    }
     for bin in [
         format!("{root}\\bin\\mysqladmin.exe"),
         format!("{root}\\bin\\bin\\mysqladmin.exe"),
     ] {
-        if std::path::Path::new(&bin).is_file() {
+        if std::path::Path::new(&bin).is_file() && !out.contains(&bin) {
             out.push(bin);
         }
     }
