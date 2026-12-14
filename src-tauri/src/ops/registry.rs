@@ -569,15 +569,20 @@ mod tests {
             );
         }
         // mysql：平台托管——run_cmd 走安装目录依赖链，不再注册 Windows 服务
-        let mysql = defs.iter().find(|d| d.id == "mysql").expect("mysql 必须内置");
+        let mysql = defs
+            .iter()
+            .find(|d| d.id == "mysql")
+            .expect("mysql 必须内置");
         assert!(!mysql.third_party, "mysql 已平台托管（thirdParty=false）");
         assert!(
-            mysql.run_cmd.contains("bin/mysqld.exe")
-                && mysql.run_cmd.contains("--defaults-file="),
+            mysql.run_cmd.contains("bin/mysqld.exe") && mysql.run_cmd.contains("--defaults-file="),
             "mysql run_cmd 必须指向安装目录依赖链: {}",
             mysql.run_cmd
         );
-        assert!(mysql.run_cmd.split(' ').count() >= 2, "run_cmd 须带 --defaults-file 参数");
+        assert!(
+            mysql.run_cmd.split(' ').count() >= 2,
+            "run_cmd 须带 --defaults-file 参数"
+        );
         for id in ["dfy-backend", "dfy-ui", "edge-conductor", "gateway-console"] {
             let d = defs.iter().find(|d| d.id == id).unwrap();
             assert!(!d.third_party, "{id} 是自研服务");

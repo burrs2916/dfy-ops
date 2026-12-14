@@ -83,7 +83,7 @@ pub fn start_sync(
         .join("mysqld.exe");
     if !exe.is_file() {
         return Err(format!(
-            "MySQL 未安装（未找到 {}）——请先到「修复中心 → 安装维护」安装平台版本",
+            "MySQL 未安装或目录未归一（未找到 {}）——到「修复中心 → 安装维护」重装一次：安装管线会把版本子目录（mysql-x.y.z-winx64）拍平到安装根，mysqld/my.ini/datadir 全部归一",
             exe.display()
         ));
     }

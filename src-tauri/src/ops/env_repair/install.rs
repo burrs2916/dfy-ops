@@ -2410,14 +2410,18 @@ async fn run_zip_install(
         }
     };
 
-    // ===== nginx/dfy-ui：程序目录搬平到 install_dir 根 =====
-    // zip 顶层版本目录（nginx-x.y.z/、dist/）会把关键文件埋进子目录，而探测、
-    // registry requires、nginx root 全按 install_dir 根解析——不搬平就会出现
-    // 「安装完成但待安装状态不更新」。搬平后 home 归一为 install_dir。
+    // ===== nginx/dfy-ui/edge-conductor/gateway-console/mysql：程序目录搬平到 install_dir 根 =====
+    // zip 顶层版本目录（nginx-x.y.z/、dist/、mysql-8.0.46-winx64/）会把关键文件埋进
+    // 子目录，而探测、registry run_cmd、my.ini、datadir、监控中心日志入口全按
+    // install_dir 根解析——不搬平就是「目录没找对」的根源（2026-12-14 用户实证：
+    // mysqld 实际在 mysql-8.0.46-winx64\bin，平台按 install_dir\bin 找必然落空）。
+    // 搬平后 home 归一为 install_dir，整条依赖链一个根。
+    // locate_home 按 marker（mysql: bin\mysqld.exe）定位 home——zip 无嵌套时
+    // home == install_dir，relocate 直接 no-op，不会误伤。
     // （nginx 用户配置的内存副本 user_nginx_conf 在解压前已读取，见上方）
     if matches!(
         target,
-        "nginx" | "dfy-ui" | "edge-conductor" | "gateway-console"
+        "nginx" | "dfy-ui" | "edge-conductor" | "gateway-console" | "mysql"
     ) {
         let home_was_root = home == install_dir;
         let idd = install_dir.clone();
